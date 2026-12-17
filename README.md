@@ -1,5 +1,7 @@
 # lean-diff-proof
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25345435.svg)](https://doi.org/10.5281/zenodo.25345435)
+
 Differential verification in Lean 4 for `iptables` firewalls and `nginx.conf` configurations.
 
 ## The problem
@@ -83,4 +85,8 @@ The repository also includes an experimental module for pure scalar Python funct
 
 ## License
 
-Licensed under the GNU General Public License v3.0 (see [LICENSE](LICENSE)). Citation metadata is in [CITATION.cff](CITATION.cff).
+Licensed under the GNU General Public License v3.0 (see [LICENSE](LICENSE)).
+
+## Citing
+
+The technical report, *Verified Change Contracts for Firewall and Reverse-Proxy Configurations*, is archived on Zenodo: [doi:10.5281/zenodo.25345435](https://doi.org/10.5281/zenodo.25345435). Citation metadata is in [CITATION.cff](CITATION.cff).

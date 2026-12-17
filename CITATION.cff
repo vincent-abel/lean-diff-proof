@@ -5,6 +5,19 @@ type: software
 authors:
   - given-names: Vincent
     family-names: Abel-Grimalt
+    orcid: "https://orcid.org/0009-0006-4117-8018"
 repository-code: "https://github.com/vincent-abel/lean-diff-proof"
 license: GPL-3.0-or-later
-date-released: "2026-12-14"
+date-released: "2026-12-17"
+preferred-citation:
+  type: report
+  title: "Verified Change Contracts for Firewall and Reverse-Proxy Configurations"
+  authors:
+    - given-names: Vincent
+      family-names: Abel-Grimalt
+      orcid: "https://orcid.org/0009-0006-4117-8018"
+  doi: "10.5281/zenodo.25345435"
+  url: "https://doi.org/10.5281/zenodo.25345435"
+  year: 2026
+  institution:
+    name: "Independent Technical Report"
