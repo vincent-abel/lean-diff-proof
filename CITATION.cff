@@ -4,7 +4,7 @@ message: "If you use this software or technical report, please cite it using the
 type: software
 authors:
   - given-names: Vincent
-    family-names: Abel-Grimalt
+    family-names: Abel
     orcid: "https://orcid.org/0009-0006-4117-8018"
 repository-code: "https://github.com/vincent-abel/lean-diff-proof"
 license: GPL-3.0-or-later
@@ -14,7 +14,7 @@ preferred-citation:
   title: "Verified Change Contracts for Firewall and Reverse-Proxy Configurations"
   authors:
     - given-names: Vincent
-      family-names: Abel-Grimalt
+      family-names: Abel
       orcid: "https://orcid.org/0009-0006-4117-8018"
   doi: "10.5281/zenodo.25345435"
   url: "https://doi.org/10.5281/zenodo.25345435"
