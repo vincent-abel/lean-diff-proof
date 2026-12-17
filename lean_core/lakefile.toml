@@ -1,0 +1,10 @@
+name = "DiffProve"
+version = "0.1.0"
+defaultTargets = ["DiffProve", "diffprove-check"]
+
+[[lean_lib]]
+name = "DiffProve"
+
+[[lean_exe]]
+name = "diffprove-check"
+root = "DiffProve.Cli"

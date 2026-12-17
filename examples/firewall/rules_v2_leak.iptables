@@ -1,0 +1,7 @@
+# Modified firewall (V2 LEAK BUG): Admin forgot `-s 10.20.0.0/16`, opening 443 to the entire internet!
+-P INPUT DROP
+-A INPUT -p tcp -s 10.0.1.0/24 --dport 22 -j ACCEPT
+-A INPUT -p tcp -s 10.10.0.0/16 --dport 443 -j ACCEPT
+-A INPUT -p tcp -s 10.10.0.0/16 --dport 80 -j ACCEPT
+-A INPUT -p tcp --dport 443 -j ACCEPT
+-A INPUT -j DROP

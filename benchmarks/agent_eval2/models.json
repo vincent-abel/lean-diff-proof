@@ -1,0 +1,9 @@
+{
+ "_comment": "Mockup values only. Copy this file to models.local.json, which git ignores, and set the real endpoint, model alias and key there; the environment (ANTHROPIC_BASE_URL, ANTHROPIC_MODEL, ANTHROPIC_API_KEY) overrides it.",
+ "base_url": "https://example.com/anthropic",
+ "model": "model-alias",
+ "api_key": null,
+ "max_tokens": 8000,
+ "timeout_s": 600.0,
+ "temperature": null
+}

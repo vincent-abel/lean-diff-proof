@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lean-diff-proof"
+version = "0.1.0"
+description = "Contract-Guided Differential Verification in Lean 4 for Python APIs and Server Configurations"
+license = {text = "GPL-3.0-only"}
+requires-python = ">=3.11"
+dependencies = ["pyyaml"]
+
+[project.scripts]
+lean-diff-proof = "lean_diff_proof.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

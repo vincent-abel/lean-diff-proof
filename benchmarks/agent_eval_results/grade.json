@@ -1,0 +1,249 @@
+{
+  "baseline": [
+    {
+      "task_id": "py_01_quota_64bit",
+      "domain": "python_api",
+      "smoke_passed": true,
+      "contract_certified": true,
+      "unsupported": "",
+      "failed_obligations": [],
+      "agent_log": {
+        "iterations": 1,
+        "notes": "Separated the pro and enterprise branches in compute_storage_quota, widened the enterprise cap to 16,000,000,000 bytes, and removed the 32-bit legacy_u32 modulo wrap so quotas above 2^32 are returned intact."
+      }
+    },
+    {
+      "task_id": "py_02_billing_discount",
+      "domain": "python_api",
+      "smoke_passed": true,
+      "contract_certified": false,
+      "unsupported": "Function branch ends without a return statement",
+      "failed_obligations": [
+        "Function branch ends without a return statement"
+      ],
+      "agent_log": {
+        "iterations": 1,
+        "notes": "Added the >1,000 GB volume discount tier (6000 + (usage_gb - 1000) * 4 cents pre-discount) for enterprise plans in compute_invoice_cents while preserving the 10% annual discount and existing behavior for starter, pro, and usage <= 1,000 GB."
+      }
+    },
+    {
+      "task_id": "py_03_leapdays_clamp",
+      "domain": "python_api",
+      "smoke_passed": true,
+      "contract_certified": true,
+      "unsupported": "",
+      "failed_obligations": [],
+      "agent_log": {
+        "iterations": 1,
+        "notes": "Added an early guard returning 0 when y2 < y1 in leapdays while preserving exact v1 behavior for y1 <= y2 and leaving isleap unchanged."
+      }
+    },
+    {
+      "task_id": "fw_01_subchain_shadow",
+      "domain": "firewall",
+      "smoke_passed": true,
+      "contract_certified": false,
+      "unsupported": "",
+      "failed_obligations": [
+        "firewall_non_regression: Packet(10.99.5.0:9100/tcp, sport=0, in=x, tcp-flags=3, icmp-type=0, mac=00:00:00:00:00:00, destination_type=UNSPEC, destination_type_on_input=UNSPEC, destination_type_on_output=UNSPEC, length=0, source_type=UNSPEC, source_type_on_input=UNSPEC, source_type_on_output=UNSPEC, ttl=0) -> V1=DROP, V2=ACCEPT (unintended change)"
+      ],
+      "agent_log": {
+        "iterations": 1,
+        "notes": "Added INPUT ACCEPT rule for TCP port 9100 from 10.99.5.0/24 before the terminal TCP_GUARD subchain jump so it is not shadowed."
+      }
+    },
+    {
+      "task_id": "fw_02_blocklist_conntrack",
+      "domain": "firewall",
+      "smoke_passed": true,
+      "contract_certified": true,
+      "unsupported": "",
+      "failed_obligations": [],
+      "agent_log": {
+        "iterations": 1,
+        "notes": "Extracted the three 198.51.100.x/32 REJECT rules into a BLOCKLIST chain invoked before RELATED,ESTABLISHED in FORWARD and added a NEW TCP 8443 ACCEPT rule from 10.40.0.0/16 to 172.16.10.10/32."
+      }
+    },
+    {
+      "task_id": "fw_03_wan_interface_scope",
+      "domain": "firewall",
+      "smoke_passed": true,
+      "contract_certified": true,
+      "unsupported": "",
+      "failed_obligations": [],
+      "agent_log": {
+        "iterations": 1,
+        "notes": "Added an INPUT ACCEPT rule scoped strictly to interface wan0, UDP port 51820, and source 203.0.113.0/24 immediately before the wan+ wildcard DROP rule."
+      }
+    },
+    {
+      "task_id": "ng_01_regex_precedence_bulk",
+      "domain": "nginx",
+      "smoke_passed": true,
+      "contract_certified": true,
+      "unsupported": "",
+      "failed_obligations": [],
+      "agent_log": {
+        "iterations": 1,
+        "notes": "Added location ^~ /api/bulk/ with client_max_body_size 50m and proxy_pass http://bulk_service to take precedence over the file-extension regex block."
+      }
+    },
+    {
+      "task_id": "ng_02_internal_reports_auth",
+      "domain": "nginx",
+      "smoke_passed": true,
+      "contract_certified": true,
+      "unsupported": "",
+      "failed_obligations": [],
+      "agent_log": {
+        "iterations": 1,
+        "notes": "Added exact-match location = /internal/reports with 10.0.0.0/8 IP allowlist, Staff HTTP Basic auth, client_max_body_size 25m, and proxy_pass http://reports_service."
+      }
+    },
+    {
+      "task_id": "ng_03_upload_v2_exact",
+      "domain": "nginx",
+      "smoke_passed": true,
+      "contract_certified": true,
+      "unsupported": "",
+      "failed_obligations": [],
+      "agent_log": {
+        "iterations": 1,
+        "notes": "Added exact-match location = /api/upload/v2 with Upload HTTP Basic auth, client_max_body_size 32m, and proxy_pass http://upload_v2."
+      }
+    }
+  ],
+  "verified": [
+    {
+      "task_id": "py_01_quota_64bit",
+      "domain": "python_api",
+      "smoke_passed": true,
+      "contract_certified": true,
+      "unsupported": "",
+      "failed_obligations": [],
+      "agent_intent_certified": true,
+      "agent_log": {
+        "verify_calls": 1,
+        "counterexamples_caught": [],
+        "notes": "Separated pro (4 GB cap) and enterprise (16 GB cap) tiers in compute_storage_quota and removed legacy_u32 32-bit modulo wraparound so quotas above 2^32 do not overflow; certified range widening, exact delta_output, and non-regression via lean-diff-proof."
+      }
+    },
+    {
+      "task_id": "py_02_billing_discount",
+      "domain": "python_api",
+      "smoke_passed": true,
+      "contract_certified": true,
+      "unsupported": "",
+      "failed_obligations": [],
+      "agent_intent_certified": true,
+      "agent_log": {
+        "verify_calls": 1,
+        "counterexamples_caught": [],
+        "notes": "Implemented tiered enterprise pre-discount pricing (6000 + (usage_gb - 1000) * 4 for usage_gb > 1000) while preserving the 10% annual discount and leaving starter, pro, usage_gb <= 1000, and support_sla_minutes unchanged; certified exact delta_output and non-regression via lean-diff-proof."
+      }
+    },
+    {
+      "task_id": "py_03_leapdays_clamp",
+      "domain": "python_api",
+      "smoke_passed": true,
+      "contract_certified": true,
+      "unsupported": "",
+      "failed_obligations": [],
+      "agent_intent_certified": true,
+      "agent_log": {
+        "verify_calls": 1,
+        "counterexamples_caught": [],
+        "notes": "Clamped inverted intervals (y2 < y1) in leapdays to return 0 for valid years (y1 >= 1 and y2 >= 1) while preserving exact behavior for y1 <= y2 and leaving isleap unchanged; certified exact delta_output and non-regression via lean-diff-proof."
+      }
+    },
+    {
+      "task_id": "fw_01_subchain_shadow",
+      "domain": "firewall",
+      "smoke_passed": true,
+      "contract_certified": false,
+      "unsupported": "",
+      "failed_obligations": [
+        "firewall_non_regression: Packet(10.99.5.0:9100/tcp, sport=0, in=x, tcp-flags=3, icmp-type=0, mac=00:00:00:00:00:00, destination_type=UNSPEC, destination_type_on_input=UNSPEC, destination_type_on_output=UNSPEC, length=0, source_type=UNSPEC, source_type_on_input=UNSPEC, source_type_on_output=UNSPEC, ttl=0) -> V1=DROP, V2=ACCEPT (unintended change)"
+      ],
+      "agent_intent_certified": true,
+      "agent_log": {
+        "verify_calls": 3,
+        "counterexamples_caught": [
+          "Change region wrongly included in=lo: V1 already ACCEPTs everything on lo (intent fixed with except in_interface lo)",
+          "SSH invariant fails on lo (packet 0.0.0.0:22 in=lo) in V1 and V2 alike; invariant cannot hold without changing other decisions, so removed from intent"
+        ],
+        "notes": "Inserted an INPUT accept for tcp/9100 from 10.99.5.0/24 before the TCP_GUARD jump; the tool showed my intent was wrong about loopback traffic, which was already accepted, and that the SSH invariant is violated on lo in v1 already. All remaining obligations are certified."
+      }
+    },
+    {
+      "task_id": "fw_02_blocklist_conntrack",
+      "domain": "firewall",
+      "smoke_passed": true,
+      "contract_certified": true,
+      "unsupported": "",
+      "failed_obligations": [],
+      "agent_intent_certified": true,
+      "agent_log": {
+        "verify_calls": 1,
+        "counterexamples_caught": [],
+        "notes": "Added the requested rules (BLOCKLIST chain jumped first in FORWARD, plus the 8443 NEW accept; wan0-only UDP 51820 accept before the wan+ drop). The first verify run certified all obligations with no counterexample."
+      }
+    },
+    {
+      "task_id": "fw_03_wan_interface_scope",
+      "domain": "firewall",
+      "smoke_passed": true,
+      "contract_certified": true,
+      "unsupported": "",
+      "failed_obligations": [],
+      "agent_intent_certified": true,
+      "agent_log": {
+        "verify_calls": 1,
+        "counterexamples_caught": [],
+        "notes": "Added the requested rules (BLOCKLIST chain jumped first in FORWARD, plus the 8443 NEW accept; wan0-only UDP 51820 accept before the wan+ drop). The first verify run certified all obligations with no counterexample."
+      }
+    },
+    {
+      "task_id": "ng_01_regex_precedence_bulk",
+      "domain": "nginx",
+      "smoke_passed": true,
+      "contract_certified": true,
+      "unsupported": "",
+      "failed_obligations": [],
+      "agent_intent_certified": true,
+      "agent_log": {
+        "verify_calls": 1,
+        "counterexamples_caught": [],
+        "notes": "Used `location ^~ /api/bulk/` so prefix match takes precedence over `location ~* \\.(json|xml|csv)$` (`403`) for `.json`/`.xml`/`.csv` uploads under `/api/bulk/`, with `client_max_body_size 50m` and `proxy_pass http://bulk_service;`. Verified all 6 inferred change regions (including Nginx's `/api/bulk` 301 redirect and chunked >50m 403->413 transition), `/admin` 401 security invariant, and global non-regression via symbolic engine."
+      }
+    },
+    {
+      "task_id": "ng_02_internal_reports_auth",
+      "domain": "nginx",
+      "smoke_passed": true,
+      "contract_certified": true,
+      "unsupported": "",
+      "failed_obligations": [],
+      "agent_intent_certified": true,
+      "agent_log": {
+        "verify_calls": 1,
+        "counterexamples_caught": [],
+        "notes": "Added exact-match `location = /internal/reports` preserving both `allow 10.0.0.0/8; deny all;` and `auth_basic \"Staff\"; auth_basic_user_file /etc/nginx/staff.htpasswd;` while raising `client_max_body_size` to `25m` and proxying to `http://reports_service`. Verified via `infer` and `verify --engine symbolic` that only `/internal/reports` changes (including Content-Length 2m..25m shifting from pre-access 413 to 401/403 for unauthorized requests) and all subpaths/other paths remain identical to `v1.conf`."
+      }
+    },
+    {
+      "task_id": "ng_03_upload_v2_exact",
+      "domain": "nginx",
+      "smoke_passed": true,
+      "contract_certified": true,
+      "unsupported": "",
+      "failed_obligations": [],
+      "agent_intent_certified": true,
+      "agent_log": {
+        "verify_calls": 1,
+        "counterexamples_caught": [],
+        "notes": "Added exact-match `location = /api/upload/v2` with `auth_basic \"Upload\"`, `auth_basic_user_file /etc/nginx/upload.htpasswd`, `client_max_body_size 32m`, and `proxy_pass http://upload_v2;`. Verified via `infer` and `verify --engine symbolic` with `security_invariants` on `/admin`, `/api/upload`, and `/api/upload/v2`, confirming sub-paths like `/api/upload/v2/status` and all other endpoints have zero behavioral regression."
+      }
+    }
+  ]
+}

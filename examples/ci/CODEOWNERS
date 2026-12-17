@@ -1,0 +1,11 @@
+# Example CODEOWNERS for the intent approval of `diffprove-approval.yml`: copy it to `.github/CODEOWNERS`
+# and replace the team by the reviewers who own the intents. With "Require review from Code Owners" in
+# the branch protection, a pull request that changes one of these files needs their approval. The hook
+# and the workflows are listed too: a pull request could otherwise change what is checked, or pass
+# `--intent-approved` itself.
+/.diffprove.yml                 @example-org/intent-owners
+/examples/ci/.diffprove.yml     @example-org/intent-owners
+/examples/*/intent.yaml         @example-org/intent-owners
+/scripts/pr_verify_hook.py      @example-org/intent-owners
+/.github/workflows/             @example-org/intent-owners
+/.github/CODEOWNERS             @example-org/intent-owners

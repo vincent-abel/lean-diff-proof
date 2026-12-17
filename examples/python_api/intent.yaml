@@ -1,0 +1,12 @@
+# Developer-facing API evolution intent:
+# "Widen `compute_quota` from [0, 4B] to [0, 16B] for pro tier,
+#  without changing any request <= 4B or any free-tier request,
+#  and without touching any other API endpoint."
+
+changed_endpoints:
+  compute_quota:
+    valid_input: "requested_bytes >= 0 and tier >= 0"
+    changed_from: [0, 4000000000]
+    output_range: [0, 16000000000]
+    unchanged_when: "tier == 0 or requested_bytes <= 4000000000"
+    # witness_input is optional: auto-discovered if omitted!

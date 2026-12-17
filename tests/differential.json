@@ -1,0 +1,5 @@
+{
+  "_comment": "Example values. Copy this file to differential.local.json, which git ignores, and set the real ones there.",
+  "nginx_image": "nginx:stable",
+  "use_docker": true
+}

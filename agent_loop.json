@@ -1,0 +1,9 @@
+{
+  "_comment": "Mockup values. Copy this file to agent_loop.local.json (gitignored) and set the real endpoint, model and, if needed, api_key there.",
+  "base_url": "https://example.com:8080/v1",
+  "model": "model",
+  "temperature": 0.2,
+  "max_tokens": null,
+  "timeout_s": 600,
+  "reasoning_effort": null
+}

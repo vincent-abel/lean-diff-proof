@@ -1,0 +1,82 @@
+# Example workflow: the hook of `.github/workflows/diffprove-pr.yml`, with the approval of intent changes.
+#
+# The intent and the manifest that count are those of the base branch. A pull request that changes an
+# intent file or the manifest gets the verdict INTENT CHANGED (exit code 1) until a required reviewer
+# approves it; this workflow then passes `--intent-approved`. Use it with:
+#   - `examples/ci/CODEOWNERS`, copied to `.github/CODEOWNERS`, so that the owners of the intents are
+#     the required reviewers of the intent files, the manifest, the hook and the workflows;
+#   - branch protection on the base branch: this check required, review from Code Owners required, and
+#     stale approvals dismissed when new commits are pushed;
+#   - the repository variable INTENT_APPROVERS: the logins whose approval counts, separated by commas.
+# Only an approval of the head commit counts, and only the latest review of each reviewer.
+name: DiffProve with intent approval
+
+on:
+  pull_request:
+  pull_request_review:
+    types: [submitted, dismissed]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0    # the hook reads V1, the intents and the manifest at the base ref
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Lean
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o "$RUNNER_TEMP/elan-init.sh"
+          sh "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain "$(cat lean_core/lean-toolchain)"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Build the Lean core
+        working-directory: lean_core
+        run: lake build
+
+      - name: Install the package
+        run: python -m pip install -e .
+
+      - name: Look for an approval of the head commit by an owner of the intents
+        id: approval
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          APPROVERS: ${{ vars.INTENT_APPROVERS }}
+        run: |
+          approved=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews?per_page=100" --jq '
+            group_by(.user.login) | map(last)
+            | map(select(.state == "APPROVED" and .commit_id == env.HEAD_SHA) | .user.login) | .[]')
+          flag=""
+          for login in $approved; do
+            case ",$APPROVERS," in
+              *",$login,"*) flag="--intent-approved" ;;
+            esac
+          done
+          echo "flag=$flag" >> "$GITHUB_OUTPUT"
+
+      - name: Verify the changed files
+        env:
+          # Through the environment, so that a branch name is never read as shell code.
+          BASE_REF: origin/${{ github.event.pull_request.base.ref }}
+          APPROVAL: ${{ steps.approval.outputs.flag }}
+        run: |
+          python scripts/pr_verify_hook.py --base "$BASE_REF" --manifest examples/ci/.diffprove.yml \
+            --report diffprove-report.md ${APPROVAL:+"$APPROVAL"}
+
+      - name: Write the job summary
+        if: ${{ !cancelled() }}
+        run: |
+          if [ -f diffprove-report.md ]; then
+            cat diffprove-report.md >> "$GITHUB_STEP_SUMMARY"
+          fi

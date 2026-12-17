@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+title: "lean-diff-proof: Contract-Guided Differential Verification in Lean 4"
+message: "If you use this software or technical report, please cite it using the metadata below."
+type: software
+authors:
+  - given-names: Vincent
+    family-names: Abel-Grimalt
+repository-code: "https://github.com/vincent-abel/lean-diff-proof"
+license: GPL-3.0-or-later
+date-released: "2026-12-14"

@@ -1,0 +1,24 @@
+# Example manifest for scripts/pr_verify_hook.py: the list of verified files.
+#
+# Each target has:
+#   domain   python_api, firewall or nginx
+#   path     tracked file to verify, relative to the repository root
+#   intent   file that declares the intended change, relative to the repository root
+#   options  optional mapping passed to the frontend of the domain. Example for a firewall with
+#            rules outside the model, which are then left out and listed in the report:
+#              options:
+#                allow_skip: true
+#
+# Files that are not listed are not checked.
+
+- domain: python_api
+  path: examples/python_api/api_v1.py
+  intent: examples/python_api/intent.yaml
+
+- domain: firewall
+  path: examples/firewall/rules_v1.iptables
+  intent: examples/firewall/intent.yaml
+
+- domain: nginx
+  path: examples/nginx/nginx_v1.conf
+  intent: examples/nginx/intent.yaml

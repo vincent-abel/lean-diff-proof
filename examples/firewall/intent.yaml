@@ -1,0 +1,16 @@
+# Sysadmin intent:
+# "Allow TCP/443 from 10.20.0.0/16, keep SSH/22 restricted to 10.0.1.0/24,
+#  and guarantee ZERO behavioral change for all other packets across 2^32 IPs."
+
+delta:
+  source_cidr: "10.20.0.0/16"
+  dst_port: 443
+  proto: tcp
+  expected_action: accept
+  # witness_ip is optional: auto-discovered from source_cidr if omitted!
+
+security_invariants:
+  - dst_port: 22
+    proto: tcp
+    must_be: drop
+    except_source_cidr: "10.0.1.0/24"

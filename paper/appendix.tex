@@ -1,0 +1,150 @@
+\subsection*{Contracts (\texttt{DiffProve.Core})}
+\begin{lstlisting}[language=lean]
+/-- A differential contract relating an old system `v1` and a modified system `v2`. -/
+structure DiffContract (α β : Type) where
+  v1         : α → β
+  v2         : α → β
+  validInput : α → Prop
+  inDelta    : α → Prop
+  specV2     : α → β → Prop
+
+def Safety {α β : Type} (c : DiffContract α β) : Prop :=
+  ∀ x, c.validInput x → c.specV2 x (c.v2 x)
+
+def Effectiveness {α β : Type} (c : DiffContract α β) : Prop :=
+  ∃ x, c.validInput x ∧ c.inDelta x ∧ c.v1 x ≠ c.v2 x
+
+def NonRegression {α β : Type} (c : DiffContract α β) : Prop :=
+  ∀ x, c.validInput x → ¬ c.inDelta x → c.v1 x = c.v2 x
+
+structure CertifiedEvolution {α β : Type} (c : DiffContract α β) : Prop where
+  safety        : Safety c
+  effectiveness : Effectiveness c
+  nonRegression : NonRegression c
+\end{lstlisting}
+\subsection*{Traces (\texttt{DiffProve.Network})}
+\begin{lstlisting}[language=lean]
+def evalRulesetFull (chains : Chains) (depth : Nat) (main : ChainName) (policy : Action)
+    (p : Packet) : Action × Persistent :=
+  let r := evalCalled chains p (depth + 1) main p.initial
+  (r.1.getD policy, r.2.persistent)
+
+structure TraceStep where
+  env    : Store → Store
+  conn   : Nat
+  packet : Packet
+
+def runTrace (f : Packet → Action × Persistent) : Store → List TraceStep → List (Packet × Action)
+  | _, [] => []
+  | s, st :: rest =>
+    let q := (st.env s).load st.conn st.packet
+    (q, (f q).1) :: runTrace f ((st.env s).save st.conn (f q).2) rest
+
+def TraceValid (f : Packet → Action × Persistent) : Store → List TraceStep → Prop
+  | _, [] => True
+  | s, st :: rest =>
+    let q := (st.env s).load st.conn st.packet
+    q.valid ∧ TraceValid f ((st.env s).save st.conn (f q).2) rest
+
+theorem runTrace_evolution {f1 f2 : Packet → Action × Persistent} (Δ : Packet → Prop)
+    (hOut : ∀ p, p.valid → ¬ Δ p → f1 p = f2 p)
+    (hIn : ∀ p, p.valid → Δ p → (f1 p).2 = (f2 p).2) :
+    ∀ (s : Store) (trace : List TraceStep), TraceValid f1 s trace →
+      StepsAgree Δ (runTrace f1 s trace) (runTrace f2 s trace)
+\end{lstlisting}
+\subsection*{Checkers (\texttt{DiffProve.FirewallSym}, \texttt{FirewallStatefulSym}, \texttt{NginxSym})}
+\begin{lstlisting}[language=lean]
+theorem checkRulesetEvolution_none_iff (c1 : Chains) (d1 : Nat) (p1 : Action)
+    (c2 : Chains) (d2 : Nat) (p2 : Action) (main : ChainName)
+    (valid delta : PacketSet) (spec : SafetySpec)
+    (h1 : isStatelessChains c1 = true) (h2 : isStatelessChains c2 = true) :
+    checkRulesetEvolution c1 d1 p1 c2 d2 p2 main valid delta spec = none ↔
+      CertifiedEvolution (mkContract
+        (evalRuleset c1 d1 main p1) (evalRuleset c2 d2 main p2) valid delta spec)
+
+theorem checkStatefulRulesetFullEvolution_none_iff (km : RecentKeyMap)
+    (c1 : Chains) (d1 : Nat) (p1 : Action)
+    (c2 : Chains) (d2 : Nat) (p2 : Action) (main : ChainName)
+    (valid delta : PacketSet) (spec : SafetySpec) (stateChanges : Bool)
+    (h1 : isStatefulChains km c1 = true) (h2 : isStatefulChains km c2 = true) :
+    checkStatefulRulesetFullEvolution c1 d1 p1 c2 d2 p2 main valid delta spec stateChanges = none ↔
+      CertifiedEvolution (mkFullContract
+        (evalRulesetFull c1 d1 main p1) (evalRulesetFull c2 d2 main p2) valid delta spec) ∧
+      (stateChanges = false →
+        StateKept (evalRulesetFull c1 d1 main p1) (evalRulesetFull c2 d2 main p2) valid delta)
+
+theorem symEvalNginx_correct (locs : List LocationBlock) (pieces : List (Box × SymOutcome))
+    (h : symEvalNginx locs = some pieces) :
+    (∀ r : HttpRequest, ∃ p ∈ pieces, p.1.mem r) ∧
+    (∀ p ∈ pieces, ∀ r : HttpRequest, p.1.mem r → p.2.denote r = evalNginx locs r)
+\end{lstlisting}
+\subsection*{Intents (\texttt{DiffProve.Cli} and \texttt{DiffProve.Intent})}
+\begin{lstlisting}[language=lean]
+theorem firewallIntent_complete (stateful : Bool) (main : String) (old new : Ruleset) (i : FwIntent)
+    (allowed : Bool)
+    (hs : statusOf (answer (.firewallIntent stateful main old new i allowed)) ≠ some "unsupported") :
+    statusOf (answer (.firewallIntent stateful main old new i allowed)) = some "certified" ↔
+      (Request.firewallIntent stateful main old new i allowed).Holds
+
+theorem nginxIntent_complete (old new : List (List LocationBlock)) (i : NgIntent)
+    (hs : statusOf (answer (.nginxIntent old new i)) ≠ some "unsupported") :
+    statusOf (answer (.nginxIntent old new i)) = some "certified" ↔
+      (Request.nginxIntent old new i).Holds
+
+theorem preserve_iff_agrees (main : ChainName) (old new : Version) (chain : ChainName) (a : Action)
+    (region : PacketSet) :
+    (∀ p (hv : p.valid), Mem region p hv →
+      reachesWindow (patches old new) chain new.depth main new.policy p → new.eval main p = a) ↔
+    ¬ DiffersIn ((probe old new chain a).eval main) (new.eval main) region
+
+theorem limit_iff_agrees (main : ChainName) (new : Version) (bucket : Nat) (a over : Action)
+    (region : PacketSet) :
+    (∀ p (hv : p.valid), Mem region p hv → new.eval main p = if 0 < p.tokens bucket then a else over) ↔
+    ¬ DiffersIn ((limitVersion main bucket a over).eval main) (new.eval main) region
+\end{lstlisting}
+\subsection*{Certificates checked by the kernel (\texttt{DiffProve.NginxCheck}, \texttt{NginxCheckSound})}
+\begin{lstlisting}[language=lean]
+/-- The checker. Every obligation of the plan with its verdict, if the request decodes to an
+    intent and the base conditions hold. -/
+def ngVerdicts (j : Json) (cert : NgCert) : Option (List (NgOb × Bool)) :=
+  match ctxOf j with
+  | some x => if baseOk x cert then some ((planOf x cert).map fun ob => (ob, obCheck x cert ob)) else none
+  | none => none
+
+/-- Certified: every verdict is `true`, and no change is without effect. -/
+def ngCertifies (j : Json) (cert : NgCert) : Bool :=
+  match ngVerdicts j cert with
+  | some vs => vs.all fun v => v.2 && !v.1.isNoEffect
+  | none => false
+
+theorem ngCertified_of {j : Json} {cert : NgCert} (h : ngCertifies j cert = true) : Cli.Holds j
+\end{lstlisting}
+\subsection*{What the binary prints (\texttt{DiffProve.Cli})}
+\begin{lstlisting}[language=lean]
+/-- The contract that the JSON request `j` denotes: its decoding succeeds, and the contract of the
+    decoded request holds. -/
+def Holds (j : Json) : Prop := ∃ r, decode j = .ok r ∧ r.Holds
+
+theorem run_sound {j : Json} {entries : Entries} (h : run j = .ok entries)
+    (hc : statusOf entries = some "certified") : Holds j
+
+theorem run_refutes {j : Json} {entries : Entries} (h : run j = .ok entries)
+    (hc : statusOf entries = some "counterexample") : ¬ Holds j
+
+theorem run_complete {j : Json} {entries : Entries} (h : run j = .ok entries)
+    (hs : statusOf entries ≠ some "unsupported") :
+    statusOf entries = some "certified" ↔ Holds j
+
+theorem run_complete_fragment {j : Json} {entries : Entries} {r : Request} (h : run j = .ok entries)
+    (hd : decode j = .ok r) (hf : r.fragment = true) :
+    (statusOf entries = some "certified" ↔ Holds j) ∧ statusOf entries ≠ some "unsupported"
+
+theorem runCached_fst {cache : ServeCache} (hv : cache.Valid) (j : Json) :
+    (runCached cache j).map (·.1) = run j
+
+theorem runCached_valid {cache cache' : ServeCache} (hv : cache.Valid) {j : Json} {entries : Entries}
+    (h : runCached cache j = .ok (entries, cache')) : cache'.Valid
+
+theorem runSession_fst {s : Session} (hv : s.Valid) {j : Json} (hk : isDefine j = false) :
+    (runSession s j).map (·.1) = (decodeBy (fun v => ruleset (s.source v)) j).map answer
+\end{lstlisting}

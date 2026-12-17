@@ -1,0 +1,768 @@
+\documentclass[11pt]{article}
+
+% Build the named variant with `latexmk -pdf main.tex`, and the anonymous variant as
+% described in README.md: it defines \ANON before this file is read.
+\newif\ifanonymous
+\ifdefined\ANON \anonymoustrue \else \anonymousfalse \fi
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{graphicx}
+\usepackage{listings}
+\usepackage{float}
+\usepackage{titlesec}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage[margin=1in]{geometry}
+\usepackage{microtype}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit,calc}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+
+\newcommand{\llbracket}{[\![}
+\newcommand{\rrbracket}{]\!]}
+\newcommand{\tool}{\texttt{lean-diff-proof}}
+\setlength{\emergencystretch}{3em}
+\let\oldunderscore\_
+\renewcommand{\_}{\oldunderscore\allowbreak}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!60!black,
+  citecolor=green!45!black,
+  urlcolor=blue!60!black
+}
+
+\titlespacing*{\section}{0pt}{2.2\baselineskip plus 4pt minus 2pt}{0.9\baselineskip plus 2pt}
+\setlength{\abovecaptionskip}{6pt}
+\setlength{\belowcaptionskip}{10pt}
+\setlength{\textfloatsep}{22pt plus 4pt minus 4pt}
+\setlength{\intextsep}{20pt plus 4pt minus 4pt}
+
+\lstdefinelanguage{lean}{
+  morekeywords={theorem,def,structure,where,fun,let,if,then,else,match,with,Prop,Type,by},
+  sensitive=true,
+  morecomment=[l]{--},
+  morestring=[b]"
+}
+\lstset{
+  basicstyle=\ttfamily\footnotesize,
+  breaklines=true,
+  frame=single,
+  backgroundcolor=\color{gray!5},
+  rulecolor=\color{gray!35},
+  columns=fullflexible,
+  keepspaces=true,
+  aboveskip=6pt,
+  belowskip=4pt,
+  literate={∀}{{$\forall$}}1 {∃}{{$\exists$}}1 {→}{{$\to$}}1 {↔}{{$\leftrightarrow$}}1
+    {¬}{{$\neg$}}1 {∧}{{$\land$}}1 {∨}{{$\lor$}}1 {≠}{{$\neq$}}1 {⟨}{{$\langle$}}1
+    {⟩}{{$\rangle$}}1 {∈}{{$\in$}}1 {≤}{{$\le$}}1 {×}{{$\times$}}1 {Δ}{{$\Delta$}}1
+    {α}{{$\alpha$}}1 {β}{{$\beta$}}1 {·}{{$\cdot$}}1
+}
+
+\newtheorem{definition}{Definition}
+\newtheorem{theorem}{Theorem}
+
+\title{\textbf{Verified Change Contracts for Firewall\\and Reverse-Proxy Configurations}}
+
+\ifanonymous
+\author{Anonymous author(s)}
+\else
+\author{
+  Vincent Abel-Grimalt\\
+  \small Independent Technical Report\\
+  \small \url{https://github.com/vincent-abel/lean-diff-proof}
+}
+\fi
+\ifanonymous \date{} \else \date{December 2026} \fi
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Small edits to firewall or reverse-proxy configurations often alter traffic that nobody meant to touch, and finite tests rarely catch these regressions. We verify such edits against a \emph{change contract} written in a YAML \emph{intent}, stating what the change does and claiming that nothing else changes. Our decision procedures, written in Lean~4 against Lean models of \texttt{iptables} rulesets and Nginx request processing, are proved sound from the decoded query to the printed verdict, and complete on a statically characterized fragment. The firewall contract tracks persistent state across stateful modules, holding on packet traces when the change preserves state and per packet otherwise (per packet on the real stateful firewall pairs we studied). When no intent is supplied, an untrusted search infers one and the checker certifies it, producing a verified description of every behavioral change for human review. On a 2016 corporate firewall, inference exposes a refactoring that flipped established traffic to 52 blocklisted addresses from \texttt{REJECT} to \texttt{ACCEPT}; on 527 public Nginx history pairs, 62 receive a certified modeled outcome change (43 of 61 replayable pairs reproduce a client-visible change on real Nginx, and the other 18 agree with the model). The \texttt{compiled} engine decides synthetic changes of 1\,000 firewall rules in about 1.5\,s and 1\,000 Nginx locations in 1.5 to 4.7\,s, while a \texttt{kernel} engine removes the Lean compiler from the trusted base on small configurations using generated proofs and checkable certificates.
+\end{abstract}
+
+\newpage
+
+% ============================================================================
+\section{Introduction}
+\label{sec:intro}
+% ============================================================================
+
+In January 2016, the administrator of a medium-sized company refactored the main firewall. Fifty-two rules of the form \texttt{-A FORWARD -d }\emph{address}\texttt{/32 -j REJECT} moved from the \texttt{FORWARD} chain into a user-defined chain. The new chain is reached only after \texttt{-A FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT}. Established and related traffic to the 52 blocklisted addresses therefore went from \texttt{REJECT} to \texttt{ACCEPT}. Nothing in the diff says so: the rules are all still there, and a reviewer has to evaluate the chains in their head to see it. Both versions are in a public corpus of real rulesets~\cite{diekmann2018iptables}, and Section~\ref{sec:eval-firewall} shows what our tool reports for them.
+
+Configuration changes of this kind are small and frequent. Most aim at a narrow effect (open one port to one subnet, raise one upload limit) and should leave everything else as it was. Tests check a few packets or HTTP requests, and staging often lacks the traffic that would expose a mistake. Verifying the whole configuration against a full specification is often not an option, since few teams write that specification.
+
+\paragraph{Thesis.} We check a change to a firewall or reverse-proxy configuration against a \emph{change contract}: what the change does and the claim that nothing else changes. The contract is stated in an \emph{intent}, a YAML file in which an author declares it. The checker is a decision procedure proved sound in the same proof assistant as the model, Lean~4~\cite{demoura2021lean4}, from the decoded query to the printed verdict. It is complete when it answers, and on a static fragment it always answers. When the author wrote no intent, an untrusted search infers one and the checker certifies it: the certified description of everything the change does, persistent state included, is the review artifact.
+
+\paragraph{Positioning.} Network verification has a long line of work on data-plane reachability~\cite{kazemian2012hsa,khurshid2013veriflow}, on relational specifications and differences of network changes~\cite{xu2024rela,tian2019jinjing,zhang2022dna,tang2021campion}, and on verified firewall analysis~\cite{diekmann2018iptables}. We differ in the target (host rulesets with stateful modules and Nginx routing), in the claim (non-regression over traces, persistent state included), and in the trust base (a procedure proved complete on a static fragment, with a proof that reaches the printed verdict).
+
+\paragraph{Contributions.}
+\begin{itemize}
+  \item \textbf{Change contracts over models with state (Section~\ref{sec:model}).} Lean models of the \texttt{iptables} filter table with its stateful modules (\texttt{recent}, \texttt{limit}, connection marks, ip sets) and, to our knowledge, the first formal model of Nginx location selection and request phases in a proof assistant. The meaning of an intent is a Lean proposition, and a per-packet contract on the decision and the persistent state implies agreement on every trace of packets when the change keeps the persistent state. The real firewall pairs we studied change that state, so for them the guarantee is per packet. Differential testing compares the models with the Linux kernel and a real Nginx.
+  \item \textbf{A checker verified end to end (Sections~\ref{sec:decision} and~\ref{sec:e2e}).} Symbolic checkers for firewalls and Nginx with soundness and completeness theorems, an exact translation of intents to their queries, completeness on a static fragment, and theorems about what the binary prints. Inside the binary, only the JSON parser and printer, the IO loop and the Lean compiler are trusted; a \texttt{kernel} engine decides in the Lean kernel and does without the compiler, using generated proofs for single deltas and checkable certificates for Nginx intents.
+  \item \textbf{Inference of a certified contract as the review artifact (Sections~\ref{sec:infer} and~\ref{sec:eval}).} An untrusted search proposes an intent that covers every difference between two versions, and the checker certifies it before anyone reads it. On real firewall pairs it finds a regression that the diff hides and the state changes that a per-packet comparison misses; on 527 pairs of public Nginx configurations it certifies 330 pairs, 62 of them with a modeled outcome change that we replay on a real Nginx.
+\end{itemize}
+
+Section~\ref{sec:walkthrough} gives an overview of the workflow. Sections~\ref{sec:model} to~\ref{sec:e2e} give the model, the procedures and the end-to-end guarantee. Section~\ref{sec:eval} evaluates them, Section~\ref{sec:related} discusses related work, Section~\ref{sec:limits} gives the limitations with their remedies, and Section~\ref{sec:conclusion} concludes. Appendix~\ref{app:lean} lists the Lean statements of the main theorems, and Appendix~\ref{app:kernel} details the \texttt{kernel} engine.
+
+% ============================================================================
+\section{Overview}
+\label{sec:walkthrough}
+% ============================================================================
+
+\tool{} reads two versions of a configuration, V1 and V2, and an intent, and translates them into a JSON \emph{query} (we reserve \emph{request} for HTTP requests). It answers \texttt{certified}, a counterexample, or \texttt{unsupported} with the construct it cannot decide. Three engines share this pipeline (Figure~\ref{fig:pipeline}): \texttt{compiled} runs the compiled Lean binary \texttt{diffprove-check}, \texttt{kernel} decides inside the Lean kernel without trusting the compiler, and \texttt{auto} (the default) runs \texttt{compiled} and falls back to \texttt{kernel} on \texttt{unsupported} for single-delta intents. We illustrate the workflow on the examples shipped with the tool in four steps: checking a firewall change, inferring its intent, checking a reverse-proxy change, and running the check in a pull request.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  font=\footnotesize,
+  box/.style={draw, rounded corners=2pt, align=center, minimum height=1.25cm, text width=2.45cm, inner sep=3pt},
+  trusted/.style={box, fill=orange!10, draw=orange!70!black, dashed},
+  proved/.style={box, fill=green!8, draw=green!45!black, thick},
+  data/.style={box, fill=gray!6, draw=gray!60},
+  arr/.style={-{Latex[length=2mm]}, thick}
+]
+\node[data] (in) {V1, V2\\configuration files,\\intent (YAML)};
+\node[trusted, right=0.35cm of in] (py) {Python parsers,\\intent resolution\\(trusted)};
+\node[data, right=0.35cm of py] (req) {JSON\\query};
+\node[proved, right=0.35cm of req] (chk) {\texttt{diffprove-check}\\(proved;\\compiler trusted)};
+\node[data, right=0.35cm of chk] (out) {JSON answer:\\certified,\\counterexample,\\unsupported};
+\node[proved, below=0.55cm of chk, text width=4.4cm] (ker) {\texttt{kernel} engine: generated proofs\\or checkable certificates, verified by\\the Lean kernel (proved)};
+\draw[arr] (in) -- (py);
+\draw[arr] (py) -- (req);
+\draw[arr] (req) -- (chk);
+\draw[arr] (chk) -- (out);
+\draw[arr, dashed] (req.south) |- (ker.west);
+\draw[arr, dashed] (ker.east) -| (out.south);
+\end{tikzpicture}
+\caption{Pipeline of \tool{}. Dashed orange: trusted code outside the binary. Green: code whose behavior is proved in Lean. The \texttt{compiled} engine takes the upper path, the \texttt{kernel} engine the lower one, and \texttt{auto} (default) tries \texttt{compiled} first.}
+\label{fig:pipeline}
+\end{figure}
+
+\subsection{A firewall change}
+An \texttt{iptables} ruleset allows SSH from \texttt{10.0.1.0/24} and HTTP and HTTPS from \texttt{10.10.0.0/16}, then drops the rest. The administrator opens TCP port 443 to a new subnet, \texttt{10.20.0.0/16}, and keeps SSH restricted (Listing~\ref{lst:fwex}).
+
+\begin{lstlisting}[caption={Firewall change: V1 with the added line of V2, and the intent.},label={lst:fwex},float=t]
+# rules_v1.iptables -> rules_v2_good.iptables (+ line)
+  -P INPUT DROP
+  -A INPUT -p tcp -s 10.0.1.0/24   --dport 22  -j ACCEPT
+  -A INPUT -p tcp -s 10.10.0.0/16  --dport 443 -j ACCEPT
+  -A INPUT -p tcp -s 10.10.0.0/16  --dport 80  -j ACCEPT
++ -A INPUT -p tcp -s 10.20.0.0/16  --dport 443 -j ACCEPT
+  -A INPUT -j DROP
+
+# intent.yaml
+delta:
+  source_cidr: "10.20.0.0/16"
+  dst_port: 443
+  proto: tcp
+  expected_action: accept
+security_invariants:
+  - dst_port: 22
+    proto: tcp
+    must_be: drop
+    except_source_cidr: "10.0.1.0/24"
+\end{lstlisting}
+
+The intent has three \emph{obligations}, each a claim that the checker decides separately. \emph{Safety}: V2 accepts every packet of the delta, and the invariant holds in V2. \emph{Effectiveness}: some packet of the delta changes its decision. \emph{Non-regression}: no packet outside the delta changes its decision, or the persistent state it leaves. The checker certifies the good version over all packets of the model. It rejects two faulty versions. With the new rule placed after the final \texttt{DROP}, safety and effectiveness fail on the packet \texttt{10.20.0.1:443/tcp}, which both versions drop; with the source omitted, non-regression fails on a packet from outside \texttt{10.20.0.0/16} that V2 now accepts.
+
+\subsection{Inferring the intent}
+When nobody wrote an intent, \texttt{lean-diff-proof infer firewall} proposes one from the two files and writes it only after the checker certifies it. Listing~\ref{lst:infer} shows the intent inferred for the good version. It uses the \texttt{changes} form of Section~\ref{sec:intents}: a list of regions, each with the decisions before and after.
+
+\begin{lstlisting}[caption={Intent inferred for the good version of Listing~\ref{lst:fwex}. The comments name the rule that decides in each version.},label={lst:infer},float=t]
+# Inferred from rules_v1.iptables and rules_v2_good.iptables. This file must be reviewed:
+# it describes what the change does, which may not be what was intended.
+
+chain: INPUT
+
+changes:
+  # 1. V1: `-A INPUT -j DROP`
+  # V2: `-A INPUT -p tcp -s 10.20.0.0/16 --dport 443 -j ACCEPT`
+  - source_cidr: 10.20.0.0/16
+    proto: tcp
+    dst_port: 443  # https
+    from: drop
+    to: accept
+\end{lstlisting}
+
+On the faulty version without the source, by contrast, the inferred intent has no \texttt{source\_cidr}: TCP port 443 goes from \texttt{drop} to \texttt{accept} for every source except \texttt{10.10.0.0/16} (already accepted in V1), and a warning in the header says that new connections become accepted from any source address. The intent states the effect without requiring the reviewer to evaluate the chains. It says what the change does, not what it was meant to do; the two coincide only if a reviewer agrees.
+
+\subsection{A reverse-proxy change}
+An operator raises \texttt{client\_max\_body\_size} on \texttt{/api/upload} from \texttt{4g} to \texttt{16g} (4 and 16\,GiB), keeps \texttt{/admin} behind authentication, and leaves the other routes alone (Listing~\ref{lst:ngex}).
+
+\begin{lstlisting}[caption={Nginx change (\texttt{4g} to \texttt{16g} on \texttt{/api/upload}) and its intent.},label={lst:ngex},float=t]
+server {
+    client_max_body_size 1m;
+    location = /api/health { return 200 "ok"; }
+    location = /api/upload {
+-       client_max_body_size 4g;
++       client_max_body_size 16g;
+        proxy_pass http://upload_service;
+    }
+    location = /admin {
+        auth_basic "Admin Area";
+        proxy_pass http://admin_service;
+    }
+    location / { proxy_pass http://web_backend; }
+}
+
+# intent.yaml
+delta:
+  path: "/api/upload"
+  old_max_body: "4g"
+  new_max_body: "16g"
+  expected_upstream: "http://upload_service"
+security_invariants:
+  - path: "/admin"
+    unauthenticated_status: 401
+\end{lstlisting}
+
+The checker certifies the change over every HTTP request that a client can send: the upstream for bodies up to 16\,GiB on \texttt{/api/upload}, HTTP~413 above, HTTP~401 on \texttt{/admin} without credentials, an upload of 4\,GiB plus one byte as the witness of effectiveness, and the same outcome everywhere else. If the edit also deletes \texttt{auth\_basic} from \texttt{/admin}, the invariant and non-regression both fail on HTTP requests to \texttt{/admin}. For the invariant, the counterexample is an unauthenticated HTTP request that V2 now proxies to \texttt{admin\_service}.
+
+\subsection{In a pull request}
+\label{sec:hook}
+A pull-request hook checks every file that the \emph{manifest} lists, from the base ref (V1) to the head (V2), against its intent. The manifest is a YAML file in the repository that lists each checked configuration file with its kind and its intent. Because the pull-request author (a person or an automated agent) controls the head commit, the hook treats the intents and manifest of the base ref as authoritative. A target whose intent or manifest entry changed is checked against the new intent and gets \texttt{INTENT CHANGED}, failing the check until a required reviewer approves the head commit; a changed file with no intent gets an inferred, certified intent and the verdict \texttt{PROPOSED}, which also fails until a person commits it. Human review of the intent remains essential: if an author inserts an \texttt{ACCEPT} before a guard chain and declares the whole region as $\Delta$, the checker certifies what was declared, not what was meant. The guarantee therefore rests on branch protection and code owners covering the intents, the manifest, the hook, and the workflows.
+
+% ============================================================================
+\section{Formal Model and Contract}
+\label{sec:model}
+% ============================================================================
+
+We define differential contracts, instantiate them with Lean models of \texttt{iptables} (including persistent state and packet traces) and Nginx, and give the formal semantics of YAML intents.
+
+\subsection{Contracts}
+A contract relates two semantics over the same inputs.
+
+\begin{definition}[Differential contract]
+A contract is a tuple $C = (V_1, V_2, \mathcal{V}, \Delta, \mathcal{S})$ where $V_1, V_2 : \alpha \to \beta$ are the semantics of the two versions, $\mathcal{V} : \alpha \to \mathsf{Prop}$ selects the valid inputs, $\Delta : \alpha \to \mathsf{Prop}$ is the declared change domain, and $\mathcal{S} : \alpha \to \beta \to \mathsf{Prop}$ is the target specification of $V_2$.
+\end{definition}
+
+The contract is certified when three obligations hold (\texttt{CertifiedEvolution}, Appendix~\ref{app:lean}):
+\begin{align}
+  \textbf{Safety}(C) &\;\triangleq\; \forall x,\; \mathcal{V}(x) \to \mathcal{S}(x, V_2(x)) \label{eq:safety} \\
+  \textbf{Effectiveness}(C) &\;\triangleq\; \exists x,\; \mathcal{V}(x) \land \Delta(x) \land V_1(x) \neq V_2(x) \label{eq:effect} \\
+  \textbf{NonReg}(C) &\;\triangleq\; \forall x,\; \mathcal{V}(x) \land \neg \Delta(x) \to V_1(x) = V_2(x) \label{eq:nonreg}
+\end{align}
+
+Non-regression uses V1 as the specification outside $\Delta$, as regression verification does~\cite{godlin2013regression}. A defect that V1 already has outside $\Delta$ is preserved, not detected. Safety and the security invariants are absolute claims about V2 and do not depend on V1.
+
+\paragraph{From an intent to a contract.} A \texttt{delta} intent, such as those of Listings~\ref{lst:fwex} and~\ref{lst:ngex}, denotes one contract. $\Delta$ is the region that the delta names (a source block, port and protocol; or a path and body sizes). The specification is $\mathcal{S}(x, y) \triangleq (\Delta(x) \to y = e) \land I(x, y)$, where $e$ is the expected decision or outcome and $I$ the conjunction of the security invariants. $\mathcal{V}$ selects valid packets or client-sendable HTTP requests (\texttt{Sendable}, Section~\ref{sec:nginx-model}). A \texttt{changes} intent generalizes this with one region per change, a set of decisions before (\texttt{from}) and after (\texttt{to}) in place of $e$, and a \texttt{partial} flag (Section~\ref{sec:intents}). In both forms, a Lean predicate (\texttt{FwIntent.Holds} or \texttt{NgIntent.Holds}, Section~\ref{sec:intents}) expresses this conjunction of obligations, so a certified intent is a certified contract.
+
+\subsection{Firewalls}
+A packet carries the fields that a rule can test: addresses, protocol, ports, interfaces, TCP flags, ICMP type and code, source MAC address, length, TTL, TOS and DSCP, the owner of a local socket, the connection state and the status bits of a tracked connection. A ruleset is a set of chains: built-in chains with a policy, user-defined chains reached by \texttt{-j} or \texttt{-g}, and \texttt{RETURN}. The decision of a hook is a first-match walk with \texttt{ACCEPT}, \texttt{DROP} and \texttt{REJECT} as verdicts. \texttt{nftables} rules compile to the same structure. The model covers the filter table for IPv4.
+
+Each match module has one of three statuses, counted in Table~\ref{tab:coverage}; \texttt{lean-diff-proof coverage} generates the full list from the code.
+\begin{itemize}
+  \item \emph{Exact}: its behavior is modeled and the checker decides it exactly. For example, \texttt{multiport} becomes a union of port intervals, and \texttt{--ctstate SNAT} and \texttt{DNAT} read two status bits of the tracked connection, as the kernel does.
+  \item \emph{Environment}: it reads a state that the packet does not carry, which becomes an input of the model, the same for both versions. For example, \texttt{recent} reads the hits of the address in a list, and \texttt{limit} the tokens of a bucket.
+  \item \emph{Opaque}: an unknown truth value, the same in both versions, over which the checker quantifies. For example, \texttt{string} matches on the content of the packet. The IPv6 extension-header matches are opaque with one value for the whole traversal, since the filter table never changes those headers.
+\end{itemize}
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+\textbf{Domain} & \textbf{Exact} & \textbf{Environment} & \textbf{Ignored} & \textbf{Opaque} \\
+\midrule
+Firewall, match modules & 19 & 8 & 0 & 23 \\
+Firewall, targets & 16 & 0 & 0 & 0 \\
+Nginx, directive groups & 18 & 4 & 3 & 2 \\
+\bottomrule
+\end{tabular}
+\caption{Entries of the coverage table by status. A firewall module that is not listed is opaque; an Nginx directive that is not listed makes its location opaque.}
+\label{tab:coverage}
+\end{table}
+
+\paragraph{Persistent state.} Some modules read and write a state that outlives the packet: the hits of each \texttt{recent} list, the tokens of each \texttt{limit} and \texttt{hashlimit} bucket, the mark of the connection, and the content of each ip set. The initial state is an input shared by both versions. Writes (\texttt{recent --set}, \texttt{--update}, \texttt{--remove}, \texttt{MARK}, \texttt{CONNMARK}, the \texttt{SET} target, the token that a matching \texttt{limit} takes) update it during the walk, so a write can change the decision of a later rule for the same packet. A \texttt{set} match reads the element of the packet that its flags name, and a \texttt{SET} target adds or deletes that element. A set matched or changed with fewer flags than its dimension does nothing, as in the kernel: the match fails, its negation holds, and the target leaves the set as it was. The function
+\[
+  \mathsf{evalRulesetFull} : \mathsf{Packet} \to \mathsf{Action} \times \mathsf{Persistent}
+\]
+gives the decision and the state the packet leaves.
+
+The stateful contract uses $\mathsf{evalRulesetFull}$ as $V_1$ and $V_2$: non-regression then requires the same decision \emph{and} the same persistent state outside the delta. Inside the delta, the decision may change, but the state must stay the same (\texttt{StateKept}) unless the intent says \texttt{state\_changes: allowed}. A V2 that drops a \texttt{recent --set} or a \texttt{CONNMARK --save-mark} while giving every packet its old decision is therefore a regression.
+
+\paragraph{Traces.} The checker decides a per-packet contract, but traffic is a sequence of packets. A \emph{store} holds the persistent state between packets: the mark of each connection, the token buckets, the \texttt{recent} lists and the ip sets. A trace step applies an environment change that does not depend on the ruleset (tokens refilled with time, \texttt{recent} entries that leave their window, expired connections), then \emph{loads the persistent fields of the packet}: it copies into the packet the mark of its connection and the rest of the store. It evaluates the packet and saves the state it leaves into the store. A trace is \emph{valid} (\texttt{TraceValid}) when every packet, once loaded, is a valid packet.
+
+\begin{theorem}[Evolution on traces, \texttt{runTrace\_evolution}]
+\label{thm:trace}
+Let $f_1, f_2 : \mathsf{Packet} \to \mathsf{Action} \times \mathsf{Persistent}$. If $f_1$ and $f_2$ give the same decision and persistent state to every valid packet outside $\Delta$, and the same persistent state to every valid packet inside $\Delta$, then on every valid trace from a shared store both see the same packets, step by step, and give the same decision to every packet outside $\Delta$.
+\end{theorem}
+
+The proof is an induction on the trace: the stores of the two versions stay equal, so each packet is evaluated from the same state in both. The hypotheses are exactly the stateful non-regression and \texttt{StateKept}, so a certified stateful contract holds on every trace. With \texttt{state\_changes: allowed}, the second hypothesis is dropped, and the guarantee is per packet from a shared state.
+
+\subsection{Nginx}
+\label{sec:nginx-model}
+An HTTP request carries a path, a method, a body size (declared or chunked), a client address, whether it carries valid credentials, the index of the server that handles it, and an environment: which files and directories exist, and the answers of the patterns that the model leaves uninterpreted. The evaluation $\mathsf{evalNginx}$ follows the phases of Nginx. These are the rewrite phase of the server; the choice of a location (exact match, longest \texttt{\^{}\textasciitilde} prefix, regular expressions in file order, longest plain prefix, named locations, nested locations); the rewrite phase of the location (\texttt{rewrite}, \texttt{if}, \texttt{set}, \texttt{return}, \texttt{break}); the access phase (\texttt{allow}, \texttt{deny}, \texttt{auth\_basic}, \texttt{satisfy}, \texttt{limit\_except}); the body-size check (HTTP~413); and the content phase (\texttt{try\_files}, \texttt{index}, \texttt{root}, \texttt{alias}, \texttt{proxy\_pass}, \texttt{error\_page}). Internal redirects are followed up to the limit of Nginx. The outcome is a status, an upstream, or a file.
+
+The Nginx statuses of Table~\ref{tab:coverage} follow the firewall ones. Exact directives, such as \texttt{return} and \texttt{proxy\_pass}, are modeled. Environment directives, such as \texttt{root} and \texttt{try\_files}, read which files exist, an input of the model shared by both versions. Directives that do not choose the outcome (logging, compression, \texttt{add\_header}, caching, timeouts, TLS) are \emph{ignored}, and non-regression is about outcomes only. Handlers that the model does not follow (\texttt{fastcgi\_pass}, \texttt{limit\_req}, \texttt{stub\_status}) make their location \emph{opaque}, with the same unknown outcome in both versions.
+
+\paragraph{HTTP requests that a client can send.} The contracts quantify over \texttt{Sendable} HTTP requests: an IPv4 client address, a known method, and a path that Nginx can produce after normalizing the request target, with no \texttt{.} or \texttt{..} segment and no empty segment except the last. Both the model and Nginx reject paths containing a null byte with HTTP~400 before selecting a location; \texttt{Sendable} leaves these paths out, since both versions answer 400 there.
+
+\subsection{Intents}
+\label{sec:intents}
+An intent is a YAML file in one of two forms. A \texttt{delta} names one region (a source block, port and protocol for a firewall; a path and a new body limit for Nginx) and the expected decision or outcome there. A list of \texttt{changes} gives regions, each with the decisions or outcomes before (\texttt{from}) and after (\texttt{to}), exceptions, and a \texttt{partial} flag when some inputs of the region may keep their old decision. An Nginx change may instead claim that only listed directives change, with the same outcome. Both forms can add security invariants.
+
+The meaning of an intent is a Lean proposition, \texttt{FwIntent.Holds} for firewalls and \texttt{NgIntent.Holds} for Nginx. For \texttt{changes}, it says: in the region of each change, V1 decides one of \texttt{from} and V2 one of \texttt{to}; some input of the region changes; two changes that overlap agree on their decisions; the invariants hold in V2; and no input outside the regions changes. With the stateful option, it also says that the persistent state is kept where the intent does not allow it to change.
+
+\paragraph{Two forms that are not about a region of headers.} Some firewall changes are not a claim about a set of packet headers.
+\begin{itemize}
+  \item \texttt{preserve\_earlier\_rules: true} claims the expected decision for the packets that reach the edited \emph{window} of the chain, the contiguous changed rules between an unchanged prefix and an unchanged suffix. It serves changes such as a new rule inserted after earlier, more specific rules that must keep deciding first.
+  \item \texttt{delta: \{limit: "10/minute", expected\_action: accept\}} claims the expected decision while the bucket of the rule has a token, and the other decision once it is empty. It serves rate limits, whose decision depends on a state that no header shows.
+\end{itemize}
+Section~\ref{sec:intents-lean} reduces both to an agreement with a reference version.
+
+% ============================================================================
+\section{Decision Procedures and Their Theorems}
+\label{sec:decision}
+% ============================================================================
+
+We build symbolic checkers for firewalls and Nginx over a shared representation of finite symbolic sets, translate YAML intents into Lean queries, characterize the static fragment on which the checkers always answer, and describe intent inference and the \texttt{kernel} engine.
+
+\subsection{Symbolic sets}
+Both checkers are built on a typeclass \texttt{SymSet}~$(\sigma, \alpha)$ of finite representations of subsets of an input space, with a membership predicate $\llbracket\cdot\rrbracket$, the operations $\emptyset$, $\top$, $\cap$, $\cup$, $\neg$, and a witness function $\mathsf{choose}$:
+\begin{align*}
+  \llbracket s_1 \cap s_2 \rrbracket(x) &\iff \llbracket s_1 \rrbracket(x) \land \llbracket s_2 \rrbracket(x), &
+  \llbracket \neg s \rrbracket(x) &\iff \neg \llbracket s \rrbracket(x), \\
+  \mathsf{choose}(s) = \mathsf{some}\;x &\implies \llbracket s \rrbracket(x), &
+  \mathsf{choose}(s) = \mathsf{none} &\iff \forall x,\; \neg \llbracket s \rrbracket(x).
+\end{align*}
+The instances are interval unions (addresses, ports, sizes), finite enumerations (methods, connection states), prefix tries (interface wildcards such as \texttt{eth+}, bounded to the 15 characters of a Linux interface name), sets of literals (uninterpreted tests), and deterministic finite automata over paths. Products of these are finite unions of boxes. Every instance satisfies the laws above, proved by structural induction.
+
+\subsection{Firewall checkers}
+The symbolic evaluation of a ruleset is a partition $[(S_1, a_1), \dots, (S_m, a_m)]$ of the valid packets into sets with one decision each. It starts from $\top$; each rule with guard set $G$ splits the remaining set into $U \cap G$, sent to the target or to the called chain, and $U \cap \neg G$, passed to the next rule. Two partitions differ on a region $Q$ exactly when $\mathsf{choose}(Q \cap S_1 \cap S_2)$ returns a packet for some pair of cells with $a_1 \neq a_2$. The theorem \texttt{checkRulesetEvolution\_none\_iff} states that the stateless checker returns no failure if and only if the contract holds for every valid packet, and that every packet it returns is a witness in the model.
+
+The stateful checker carries, next to the packet set, a symbolic state: tables of mark bits, token counts per bucket, monotone windows of \texttt{recent} hits, and the membership of the packet's element in each ip set. Its partition is over pairs of a decision and a persistent state. \texttt{checkStatefulRulesetFullEvolution\_none\_iff} states that it returns no failure exactly when the stateful contract holds and, unless the intent allows state changes, \texttt{StateKept} holds. Its stateful fragment requires that each \texttt{recent} list be read with one \emph{key} (the address field, source or destination, that the list stores) and each ip set with one set of flags.
+
+\subsection{Nginx checker}
+Each regular expression of a location compiles to a deterministic automaton over a partitioned alphabet, through an $\varepsilon$-free automaton and the subset construction. The compiler and the bisimulation check that merges equivalent automata are proved sound. Location selection becomes a decision tree whose questions are about the path (automata that encode the precedence of exact, \texttt{\^{}\textasciitilde}, regular-expression and prefix locations), the method, the body size, the client address, the credentials, the files and directories that exist, and uninterpreted patterns. \texttt{symEvalNginx\_correct} proves that the leaves of the tree cover every HTTP request and give the outcome of $\mathsf{evalNginx}$.
+
+The checker searches for a branch that shows a difference or a violation. It follows the trees of V1 and V2 together, so a question that both ask at the same point is asked once. A prefix location subtracts only the longer prefixes that extend its own, and the conditions of location selection are compiled once per server.
+
+\subsection{Intents in Lean}
+\label{sec:intents-lean}
+The checker receives the intent with its values resolved to numbers (address ranges, port ranges, protocol numbers, byte counts, server indexes). The Lean translation builds the regions of the fields, the claims of each change and the overlaps, and runs the searches. Two theorems state that this translation is exact: \texttt{firewallIntent\_complete} and \texttt{nginxIntent\_complete} say that, unless the answer is \texttt{unsupported}, the checker certifies the intent exactly when \texttt{FwIntent.Holds} or \texttt{NgIntent.Holds} holds. For Nginx, the outcomes that a claim allows are tested in Lean, and the files under a directory are described by an automaton.
+
+The two firewall forms that are not about a region of headers are reduced to an agreement with a reference version. For \texttt{preserve\_earlier\_rules}, the reference is V2 with one unconditional rule of the expected decision in place of the edited window, and \texttt{preserve\_iff\_agrees} proves that V2 gives the expected decision to every packet that reaches the window exactly when V2 and the reference agree on the region. For \texttt{delta.limit}, the reference has a single \texttt{limit} rule on the same bucket, and \texttt{limit\_iff\_agrees} proves the same equivalence.
+
+\subsection{Static fragments}
+\label{sec:fragment}
+The checker answers \texttt{unsupported} when it meets a construct that it cannot decide exactly.
+\begin{itemize}
+  \item A rule outside the fragment of the stateless or stateful checker, for instance a \texttt{recent} list read with the source address in one rule and the destination in another, whose hits the symbolic state cannot track with one window.
+  \item A regular expression with an anchor that does not come to an edge of the pattern once its alternations are taken apart, such as \verb|~ ^/a(^b)|: the automaton has no state that stands for the start or the end of the path in the middle of a match.
+  \item An automaton with more than 4\,096 states.
+  \item A text that can contain the path twice, such as \texttt{\$uri\$uri} or \texttt{\$uri} next to a capture: the set of such texts is not regular, so no automaton describes the location that the result selects.
+\end{itemize}
+Completeness is useful only with a characterization of when the checker answers. \texttt{Request.fragment} is a predicate computed from the query without any search, and \texttt{run\_complete\_fragment} proves that on it the answer is never \texttt{unsupported}. For firewalls, the predicate is exactly the run-time condition: every called chain exists within the \emph{depth bound} (the number of nested chain calls that the evaluation follows, given with the ruleset), and every rule is in the stateless or stateful fragment. For Nginx, it requires that the trees built from the locations, regions and obligations reach no unsupported construct on any branch, and that their questions to the environment be pairwise compatible. It follows every branch, including those that no HTTP request reaches, so it is stricter than the run-time condition and can cost more than the search; Section~\ref{sec:eval-answers} measures both.
+
+\subsection{Inference}
+\label{sec:infer}
+Inference turns the checker into a description of a change. Its output is a \texttt{changes} intent that covers every difference between V1 and V2, decisions and persistent state, and it is written only if the checker certifies it.
+
+\paragraph{Algorithm.} \texttt{infer} keeps a list of regions, initially empty, and asks the checker for an input on which V1 and V2 differ outside the regions; if there is none, the regions cover every difference. Otherwise it widens the input field by field (a host address to the largest block, a port to a range, a dropped protocol or interface constraint) while the checker confirms that both decisions stay constant on the widened region, adds inputs decided by earlier rules as exceptions, and repeats. It then merges regions that differ in one field and removes covered ones. With the stateful checker, a packet inside the regions whose persistent state changes adds \texttt{state\_changes: allowed} with an explanatory note. For Nginx, the search starts from the class of the HTTP request (its server, the longest location path holding its path, and its other fields between the bounds named in the configurations) and adds classes with the same statement.
+
+\paragraph{What it guarantees.} The search is not trusted: the inferred intent goes through the same query path as a hand-written one, so every written intent is certified. When the decisions of a region depend on something that no header field shows (a token bucket, a \texttt{recent} list, a mark, or a file), no region has a constant decision: the change becomes \texttt{partial}, or lists the sets of decisions that V1 and V2 take there. Comments name the deciding rules or locations in each version, and warnings flag accepts from any source, traffic accepted while the rule that blocked it is still present, and unauthenticated HTTP requests that are no longer refused. The result is not guaranteed to be minimal, as it depends on the witness inputs returned by the checker.
+
+\paragraph{When it gives up.} Inference fails, reporting the changes found so far, when a packet outside every region changes only its persistent state, when both versions take all three decisions for a packet header, when more than a set number of changes are needed, or after a time limit (600\,s by default). For Nginx, it fails when the outcome of a changed location is opaque or when no statement describes a change.
+
+\paragraph{Large rulesets.} On rulesets of about 5\,000 rules, the search for a packet that changes outside the regions is split by interface name, and up to six checkers answer the parts in parallel in a fixed order so that the result does not depend on timing. A live checker receives each ruleset once in its session and then its name (Section~\ref{sec:e2e}), so that the hundreds to thousands of small queries of inference do not resend or re-compare the rulesets. A safety search skips partition cells that cannot meet the obligation region without building an intersection, and the checker caches the searches of a pair of rulesets across inference queries.
+
+\subsection{The \texttt{kernel} engine}
+\label{sec:kernel-engine}
+The \texttt{kernel} engine decides without trusting the Lean compiler by having the Lean kernel verify the result. To avoid ambiguity, we call \texttt{certified} the positive verdict of any engine, and a \emph{checkable certificate} the finite object that \texttt{kernel} validates for Nginx intents. For a single delta, \texttt{kernel} writes a Lean file with the contract theorems, proved by instantiating congruence lemmas proved once (for the edited window of a chain, or for one replaced location block); these generated proofs are sound but incomplete.
+
+An intent with \texttt{changes} has no generated proof, and evaluating the full checker in the kernel is practical only for tiny inputs. For Nginx intents, \texttt{kernel} therefore validates a checkable certificate consisting of a product of the location automata, thresholds that partition the remaining HTTP request dimensions (method, body size, client address, credentials, server) into finitely many classes with one representative each, and a verdict per obligation. Proved checkers validate each component in the kernel, and \texttt{ngCertified\_of} (Appendix~\ref{app:lean}) proves that a validated certificate whose verdicts are all true implies $\texttt{Holds}~j$, the same contract as for \texttt{compiled}. Untrusted code produces the certificate from the \texttt{compiled} answer as a hint: a wrong hint makes the kernel fail, never certify. The \texttt{kernel} engine decides 76 of 85 small Nginx targets with the verdicts of \texttt{compiled}, and none of the real histories (Section~\ref{sec:eval-kernel}); Appendix~\ref{app:kernel} details the components, bounds, and costs.
+
+% ============================================================================
+\section{End-to-End Guarantee and Trusted Base}
+\label{sec:e2e}
+% ============================================================================
+
+\subsection{What the binary prints}
+The \texttt{compiled} binary, \texttt{diffprove-check}, reads a JSON query and prints a JSON answer. Its main function decodes the JSON value into a typed query and computes the answer. \texttt{Holds}~$j$ is the contract that query $j$ denotes: it holds exactly when $j$ decodes to a query $r$ whose contract holds. For a firewall intent, that contract is \texttt{FwIntent.Holds} (with \texttt{StateKept} when stateful); for an Nginx intent, \texttt{NgIntent.Holds} over \texttt{Sendable} HTTP requests; for a stateful evolution, the stateful contract of Section~\ref{sec:model}. Three theorems govern the printed status:
+\begin{itemize}
+  \item \texttt{run\_sound}: if it prints \texttt{certified}, then $\texttt{Holds}~j$;
+  \item \texttt{run\_refutes}: if it prints \texttt{counterexample}, then $\neg\,\texttt{Holds}~j$;
+  \item \texttt{run\_complete}: unless it prints \texttt{unsupported}, it prints \texttt{certified} exactly when $\texttt{Holds}~j$.
+\end{itemize}
+Every printed counterexample is a witness in the model.
+
+In serve mode, the binary answers one query per line and keeps the evaluations of recent inputs, reusing a kept evaluation only when the decoded inputs match by decidable equality on the model types. \texttt{runCached\_fst} proves that serve mode prints the same answer as a single run, and \texttt{runCached\_valid} proves that the cache remains valid (Section~\ref{sec:eval-nginx} reports the speedup). A client may also send a ruleset once in a session under a name and refer to that name in later queries; \texttt{runSession\_fst} proves that the answer matches a single run with each name replaced by its defined value, so a client cannot induce answers for inputs other than its own definitions.
+
+\subsection{Engines and trusted base}
+Table~\ref{tab:tcb} summarizes the trust boundary and the three engines. The components outside the binary are the configuration parsers and several hundred lines of Python that parse YAML intents, resolve their values, and emit queries; the artifact names every function. The models themselves are not trusted to match the real software: Section~\ref{sec:eval-gap} validates them against the Linux kernel and a real Nginx server.
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{2.7cm}>{\raggedright\arraybackslash}p{6.4cm}>{\raggedright\arraybackslash}p{5.0cm}@{}}
+\toprule
+\textbf{Tier} & \textbf{Components} & \textbf{Consequence of a fault} \\
+\midrule
+Checked by the kernel & models, contracts, checkers, certificate checkers, translation of intents, decoding of queries, serve cache and sessions, printed status & a soundness bug in Lean \\
+\midrule
+Trusted inside the binary (\texttt{compiled} only) & \texttt{Json.parse}, \texttt{Json.compress}, the IO loops, the Lean compiler and runtime & a wrong verdict for a well-formed query \\
+\midrule
+Trusted outside the binary (every engine) & parsers of \texttt{iptables}, \texttt{nftables} and \texttt{nginx.conf}; YAML parsing of the intent and resolution of its values to numbers (blocks to ranges, names to numbers, server names to indexes, a limit to its bucket); writing of the query & a query that does not match the configuration or the intent on disk \\
+\addlinespace[2pt]
+ & the intent itself & a $\Delta$ that is too broad weakens non-regression \\
+\midrule
+Not trusted & \texttt{infer}, witness and counterexample search, replay of examples, tactic scripts, certificate producer and its hints & a refused or withheld verdict only \\
+\midrule
+\multicolumn{3}{@{}>{\raggedright\arraybackslash}p{14.6cm}@{}}{\textbf{Engines.} \texttt{compiled} runs \texttt{diffprove-check} and relies on the first three rows. \texttt{kernel} decides by a generated proof (\texttt{delta} intents), a checkable certificate (Nginx intents), or kernel evaluation of the checker, and relies on the first and third rows. \texttt{auto} (default) runs \texttt{compiled}, then \texttt{kernel} when \texttt{compiled} answers \texttt{unsupported} (except for \texttt{changes} intents, where \texttt{kernel} decides the same fragment); the report names the engine that decided.} \\
+\bottomrule
+\end{tabular}
+\caption{Trust boundary and engines.}
+\label{tab:tcb}
+\end{table}
+
+The \texttt{kernel} engine trusts the fewest components but covers less and is slower (Section~\ref{sec:eval-kernel}). Even if further optimized, it remains slower than compiled code because the kernel rewrites terms without machine arrays or in-place updates. In exchange, a \texttt{compiled} verdict is as sound as a \texttt{kernel} verdict up to a bug in the Lean compiler, runtime, or JSON/IO glue. Above a work bound or memory limit, \texttt{kernel} answers \texttt{unsupported} (Appendix~\ref{app:kernel}).
+
+An independent Python evaluator replays every example printed by \texttt{compiled} before displaying it; any disagreement triggers an internal error with no verdict. Replay guards counterexamples only: a false \texttt{certified} verdict has no example to replay.
+
+\subsection{Implementation}
+The Lean library comprises about 42\,000 lines of models, checkers, and proofs with no \texttt{sorry}. Python glue (parsers, intent resolution, inference, and the pull-request hook) invokes the checker over JSON, and a Python reimplementation of the firewall model (the \emph{mirror}) supports the differential tests of Section~\ref{sec:eval-gap}. The default test suite has 940 tests (including the fixture sets of Table~\ref{tab:fixtures}) and runs without root or a local Nginx.
+
+% ============================================================================
+\section{Evaluation}
+\label{sec:eval}
+% ============================================================================
+
+The evaluation asks five questions. When does the checker answer \texttt{unsupported} (Section~\ref{sec:eval-answers})? What does the \texttt{kernel} engine reach (Section~\ref{sec:eval-kernel})? How does the checker scale (Section~\ref{sec:eval-scale})? What does inference report on real configuration histories (Sections~\ref{sec:eval-firewall} and~\ref{sec:eval-nginx})? Do the verdicts match the real software and an independent procedure (Section~\ref{sec:eval-gap})? The capability comparison with the closest verified tool, fffuu, appears in Section~\ref{sec:related}.
+
+\paragraph{Setup.} We ran every measurement on one desktop machine with an Intel Core i5-9600KF (6 cores), Lean~4.36.0, and Python~3.14. Timings are wall-clock, end to end, with process start-up, and each is the median of three runs; they indicate orders of magnitude. The artifact maps each table and figure to the script that produces it. There is no performance baseline: no other tool decides the same contracts, and the Z3 encoding of Section~\ref{sec:eval-gap} serves as an agreement oracle rather than a speed comparison. On the walkthrough examples, both engines give the same verdicts: \texttt{compiled} answers in 135 to 151\,ms and \texttt{kernel} (using generated proofs for \texttt{delta} intents) in 426 to 553\,ms.
+
+\paragraph{Fixtures.} The test suite carries small pairs written to exercise one feature each; Table~\ref{tab:fixtures} lists the sets used below. The 75 firewall fixtures that also have generated proofs are read in two ways. As the intents are written, with persistent state compared, \texttt{compiled} certifies 32 and rejects 43. Read on decisions only, as the generated proofs read them, it certifies 40 and rejects 35; this reading serves to compare the two routes, which agree.
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{5.2cm}r>{\raggedright\arraybackslash}p{7.6cm}@{}}
+\toprule
+\textbf{Set} & \textbf{Size} & \textbf{Used for} \\
+\midrule
+Firewall fixtures with generated proofs & 75 & answers (Table~\ref{tab:answers}): 32 certified, 43 rejected; engine agreement; fffuu \\
+\quad of which in the Z3 comparison & 51 & 74 distinct queries \\
+Firewall intents with \texttt{changes} & 112 & kernel evaluation of the checker (Appendix~\ref{app:kernel}) \\
+\midrule
+Nginx fixtures with generated proofs & 66 & answers (Table~\ref{tab:answers}): 30 certified, 36 rejected \\
+Nginx intents with \texttt{changes} & 83 & certificate route of \texttt{kernel} \\
+Nginx fixtures replayed on a real Nginx & 77 & 41 witnesses and 52 counterexamples (Section~\ref{sec:eval-gap}) \\
+\bottomrule
+\end{tabular}
+\caption{Fixture sets of the test suite. Sizes count fixtures, except the Z3 row.}
+\label{tab:fixtures}
+\end{table}
+
+\subsection{When the checker answers}
+\label{sec:eval-answers}
+Table~\ref{tab:answers} counts the answers of \texttt{diffprove-check} on the inputs available to us. Every query is an equivalence check except for the fixtures, which are intents. Firewall queries return \texttt{unsupported} only outside the stateless fragment when a rule reads state; the stateful checker then answers every query. Over both checkers, as \texttt{compiled} runs them, none of the 100 corpus pairs and none of the 75 fixtures stays \texttt{unsupported}. The Nginx checker answers every query, including all 392 history pairs that parse.
+
+The static fragment covers every firewall input because the run-time condition of the firewall checkers is already static. For Nginx it covers 54 of the 66 fixture intents and 315 of the 360 random sites (one did not finish within 30\,s). The 12 fixture intents outside it ask the environment about names that the static predicate cannot combine, yet the checker answers them anyway. We did not compute the predicate on the Nginx histories, whose servers have up to a few hundred locations, because traversing every tree branch exceeded our time budget. No input inside the static fragment returned \texttt{unsupported}.
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+\textbf{Input} & \textbf{Count} & \textbf{Certified} & \textbf{Counterex.} & \textbf{Unsupp.} & \textbf{Static fragment} \\
+\midrule
+\multicolumn{6}{@{}l}{\emph{Queries}} \\
+Corpus, consecutive versions, stateless & 32 & 4 & 7 & 21 & 11 \\
+Corpus, consecutive versions, stateful & 32 & 11 & 21 & 0 & 32 \\
+Corpus, one rule removed, stateless & 68 & 7 & 21 & 40 & 28 \\
+Corpus, one rule removed, stateful & 68 & 8 & 60 & 0 & 68 \\
+Random rulesets, stateless / stateful & 200 / 200 & 163 / 143 & 37 / 57 & 0 / 0 & 200 / 200 \\
+Random Nginx sites (three generators) & 360 & 193 & 167 & 0 & 315 \\
+Nginx histories (five series), pairs & 392 & 95 & 297 & 0 & not computed \\
+\midrule
+\multicolumn{6}{@{}l}{\emph{Fixtures (intents)}} \\
+Firewall fixtures\textsuperscript{a} & 75 & 32 & 43 & 0 & 75 \\
+Nginx fixtures & 66 & 30 & 36 & 0 & 54 \\
+\bottomrule
+\end{tabular}
+\caption{Answers of \texttt{diffprove-check}. ``Stateless'' rows are queries sent to the stateless checker; \texttt{compiled} retries any \texttt{unsupported} query on the stateful checker. \textsuperscript{a}The 75 firewall fixtures produce 126 queries: 75 to the stateless checker, of which 51 are \texttt{unsupported} and retried on the stateful checker. One random site did not finish within 30\,s and is counted outside the fragment.}
+\label{tab:answers}
+\end{table}
+
+\subsection{The \texttt{kernel} engine}
+\label{sec:eval-kernel}
+We ran the checkable-certificate route of \texttt{kernel} on the two configurations of the Nginx example (a \texttt{delta} intent) and on the 83 Nginx intents with \texttt{changes}, with at most 60\,s and 4\,096\,MiB per target. It decides 76 of the 85 targets, matching the \texttt{compiled} verdict on every obligation. On the example, \texttt{kernel} takes 10.6 and 12.7\,s with 2\,261 and 2\,528\,MiB, whereas \texttt{compiled} takes at most 0.4\,s and 127\,MiB. Across the 74 decided fixtures, \texttt{kernel} takes 9.7\,s and 2\,265\,MiB in the median (at most 29.0\,s and 3\,898\,MiB). The 9 undecided targets return \texttt{unsupported}, never a conflicting verdict.
+
+The real histories stay on \texttt{compiled}. On 30 Discourse pairs with a modeled outcome change (Section~\ref{sec:eval-nginx}), the certificate route accepts the locations, but every product has 32 to 860 times more entries than the work bound allows. For firewalls, kernel evaluation of the checker matches \texttt{compiled} on 101 of the 112 intents with \texttt{changes} within 180\,s and 4\,096\,MiB each; 8 exceed these bounds, all containing two rules on the connection mark whose tests split each symbolic branch bit by bit. Appendix~\ref{app:kernel} gives the breakdown.
+
+\subsection{Scalability}
+\label{sec:eval-scale}
+We timed synthetic changes of $N$ rules or locations. \emph{Disjoint} firewalls have distinct \texttt{/24} sources and the new rule comes last; \emph{overlap} firewalls add the \texttt{/16} that contains them, with mixed decisions, and insert the new rule in the middle. Nginx \emph{routes} are exact locations, one of which gets a larger body limit; \emph{mixed} splits them into exact, prefix, \texttt{\^{}\textasciitilde} and regular-expression locations. These are \texttt{delta} changes, so the \texttt{kernel} engine uses generated proofs. Figure~\ref{fig:scale} gives the medians; Table~\ref{tab:scale} in Appendix~\ref{app:scale} gives the numbers.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=0.82\textwidth, height=6.0cm,
+  xlabel={Size ($N$ rules or locations)}, ylabel={Time (ms)},
+  xmin=0, xmax=1040, ymode=log, ymin=20, ymax=10000,
+  grid=major, grid style={dashed, gray!30},
+  legend style={font=\scriptsize, at={(0.5,-0.22)}, anchor=north, legend columns=2},
+  tick label style={font=\small}, label style={font=\small}
+]
+\addplot[color=blue!75!black, mark=*, thick] coordinates {(10,336) (50,495) (100,724) (200,1138) (500,2526)};
+\addlegendentry{Firewall disjoint, \texttt{kernel}}
+\addplot[color=blue!75!black, mark=o, thick, dashed] coordinates {(10,35) (50,44) (100,63) (200,120) (500,451) (1000,1556)};
+\addlegendentry{Firewall disjoint, \texttt{compiled}}
+\addplot[color=orange!80!black, mark=triangle*, thick] coordinates {(10,318) (50,462) (100,643) (200,1035) (500,2200)};
+\addlegendentry{Firewall overlap, \texttt{kernel}}
+\addplot[color=orange!80!black, mark=triangle, thick, dashed] coordinates {(10,32) (50,43) (100,61) (200,148) (500,428) (1000,1451)};
+\addlegendentry{Firewall overlap, \texttt{compiled}}
+\addplot[color=teal!75!black, mark=square*, thick] coordinates {(10,399) (50,713) (100,1116) (200,1984) (500,4756)};
+\addlegendentry{Nginx routes, \texttt{kernel}}
+\addplot[color=teal!75!black, mark=square, thick, dashed] coordinates {(10,43) (50,81) (100,128) (200,239) (500,636) (1000,1459)};
+\addlegendentry{Nginx routes, \texttt{compiled}}
+\addplot[color=red!70!black, mark=diamond, thick, dashed] coordinates {(10,58) (50,200) (100,376) (200,767) (500,2172) (1000,4721)};
+\addlegendentry{Nginx mixed, \texttt{compiled}}
+\end{axis}
+\end{tikzpicture}
+\caption{Time against size for the \texttt{kernel} engine with generated proofs (solid) and \texttt{compiled} (dashed), process start-up included. The figure also plots $N = 50$, which Table~\ref{tab:scale} omits. A naive proof that unfolds both configurations fails or times out (30\,s) from $N = 10$ on disjoint firewalls and Nginx routes, and from $N = 100$ on overlapping firewalls; it is not plotted.}
+\label{fig:scale}
+\end{figure}
+
+The generated proofs grow about linearly on our synthetic families and decide every input up to 500. The \texttt{compiled} engine is the fastest on every input: 7 to 12 times faster than the generated proofs at $N \le 200$, and 5 to 8 times at 500. On our synthetic families, its time grows about linearly with the number of Nginx locations, to 1.5\,s for 1\,000 exact locations and 4.7\,s for 1\,000 mixed ones; on firewalls it grows somewhat faster than linearly, to 1.5 to 1.6\,s for 1\,000 rules.
+
+% ============================================================================
+\subsection{Real firewalls}
+\label{sec:eval-firewall}
+We fetch the corpus of Diekmann et al.~\cite{diekmann2018iptables} at a pinned commit and never commit it, since its licenses restrict reuse. Of the 90 files with a \texttt{*filter} table, 72 parse. The parser refuses the 18 others with a reason: 8 are not dumps (shell transcripts or scripts around the rules), 4 use IPv6, 3 have no \texttt{INPUT} policy, 1 has anonymized addresses, and 2 have other causes. The parser never reads a refused file approximately.
+
+\paragraph{The 2016 pair, \texttt{FORWARD}.} We took two versions of the firewall of the medium-sized company, from 30 and 31 January 2016; the first has 588 \texttt{-A} lines, 564 of them on \texttt{FORWARD}. Without any intent, \texttt{infer} describes the change as four changes on \texttt{FORWARD} and one on \texttt{INPUT}. On \texttt{FORWARD}, the 52 \texttt{/32} reject rules now sit behind the \texttt{ESTABLISHED} accept: established and related traffic to the 52 addresses goes from \texttt{REJECT} to \texttt{ACCEPT}, and the inferred intent warns that the rule that blocked it is still in V2. The three other \texttt{FORWARD} changes concern new connections: those that arrive on \texttt{eth0} go from \texttt{ACCEPT} to \texttt{REJECT} except to the 52 addresses, and new connections between \texttt{172.16.2.0/24} and \texttt{192.168.255.0/24}, in both directions, go from \texttt{REJECT} to \texttt{ACCEPT}. \texttt{infer} takes 4.5\,s on \texttt{FORWARD} (median of three runs), of which the certification of the intent takes 25\,ms.
+
+\paragraph{The 2016 pair, \texttt{INPUT} and state.} On \texttt{INPUT}, new UDP connections to port 1194 go from \texttt{REJECT} to \texttt{ACCEPT} except on the interfaces \texttt{eth0} and \texttt{lo}. The change is marked \texttt{partial}, because sources that a \texttt{recent} rule lists as port scanners are still rejected. The intent also carries \texttt{state\_changes: allowed}: the accepted packets no longer reach the rule that records the sources of a port scan, so V2 stops updating the \texttt{recent} list \texttt{UDP-PORTSCAN} for them. A per-packet comparison of decisions would miss this, and for this pair the guarantee is per packet, not on traces. \texttt{infer} takes 0.5\,s on \texttt{INPUT}, of which the certification takes 3\,ms. Whether the author meant these changes is for a reviewer to say.
+
+\paragraph{Large pairs.} The corpus also has dated dumps of the firewall of a university chair from 2015 and 2016. The \texttt{FORWARD} chain has about 5\,000 rules in 65 chains and uses \texttt{recent}, \texttt{state}, \texttt{limit} and MAC matches. The dumps replace every source MAC address by the same placeholder, which we substitute with one constant address. For each of the four pairs of successive dumps, \texttt{infer} gives a certified intent within its default time limit of 600\,s (Table~\ref{tab:large}). The intents carry \texttt{state\_changes: allowed}, since some packets of the changes now take a \texttt{limit} token that they did not take before, so here too the guarantee is per packet. A third to two thirds of the changes of each pair have lists of decisions that hold all three decisions: they say where decisions change, not what they become.
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+\textbf{Pair (\texttt{FORWARD})} & \textbf{Rules} & \textbf{Changed lines} & \textbf{Changes} & \textbf{Inference (s)} & \textbf{Certification (s)} \\
+\midrule
+2015-05-13 to 2015-05-15 & 4\,822 & 90 & 35 & 37 & 14 \\
+2015-05-15 to 2015-09-03 & 4\,814 & 802 & 27 & 132 & 44 \\
+2015-09-03 to 2016-03-16 & 4\,946 & 531 & 15 & 76 & 18 \\
+2016-03-16 to 2016-06-27 & 4\,911 & 3\,640 & 16 & 48 & 15 \\
+\bottomrule
+\end{tabular}
+\caption{Inference on the four pairs of the university chair. Changed lines count the \texttt{-A} lines that differ; the inference time includes the certification.}
+\label{tab:large}
+\end{table}
+
+\subsection{Real Nginx histories}
+\label{sec:eval-nginx}
+We took 527 pairs of consecutive distinct versions from five public series in four projects: the \texttt{h5bp} server configurations, the same with the virtual hosts of its CI (\texttt{h5bp-ci}), and the sample configurations that Discourse, Mastodon and Nextcloud ship in their repositories (the artifact lists every commit). Nextcloud is run with the stock include files of the Nginx image (\texttt{mime.types}, \texttt{fastcgi\_params}), as a real installation has them. Each pair goes through the parser, the equivalence check, and \texttt{infer}. A certified answer falls in one of three classes:
+\begin{itemize}
+  \item[(a)] \emph{same directives}: V1 and V2 differ only in comments, layout or order that Nginx does not see;
+  \item[(b)] \emph{directives only}: a certified intent whose changes keep every modeled outcome and change only ignored directives such as \texttt{add\_header} or \texttt{expires}; it certifies which directives changed and where, not what a client sees;
+  \item[(c)] \emph{modeled outcome change}: a certified intent with at least one change of status, upstream or file in a modeled location.
+\end{itemize}
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{5pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+\textbf{Series} & \textbf{Pairs} & \textbf{Both parse} & \textbf{(c) modeled outcome} & \textbf{(b) directives} & \textbf{(a) same} & \textbf{Not certified} \\
+\midrule
+\texttt{h5bp} & 228 & 100 & 1 & 55 & 44 & 0 \\
+\texttt{h5bp-ci} & 75 & 70 & 0 & 41 & 24 & 5 \\
+Discourse & 147 & 145 & 55 & 61 & 12 & 17 \\
+Mastodon & 22 & 22 & 6 & 15 & 1 & 0 \\
+Nextcloud (stock includes) & 55 & 55 & 0 & 1 & 14 & 40 \\
+\midrule
+\textbf{Total} & \textbf{527} & \textbf{392} & \textbf{62} & \textbf{173} & \textbf{95} & \textbf{62} \\
+\bottomrule
+\end{tabular}%
+}
+\caption{Classes of the certified answers on 527 real Nginx configuration pairs. No pair was \texttt{unsupported} by the checker, crashed or timed out.}
+\label{tab:nginx-hist}
+\end{table}
+
+\paragraph{Modeled outcome changes.} Class (c) is where the certified intent concerns behavior: 62 pairs (12\,\% of all pairs, 16\,\% of parseable pairs), 55 in Discourse, 6 in Mastodon, and 1 in \texttt{h5bp} (Table~\ref{tab:nginx-hist}). Our replay harness reduces each configuration to its \texttt{http} level with its includes expanded and sends the checker's HTTP request to real Nginx servers (\texttt{nginx:1.30.6}) running V1 and V2 in the environment of that request (files, client address, credentials).
+
+\paragraph{Replay on a real Nginx.} One pair cannot be replayed because its upstream is an address with a port. Of the 61 others, 43 reproduce a client-visible change: Nginx returns the modeled outcomes in both versions, and they differ. The other 18 agree with the model with no client-visible change: the modeled outcome changes (for instance, from one file to another), while the status and body seen by a client do not. None fails to reproduce. Two features of the model came from this replay: paths with a null byte return HTTP~400 before location selection, and \texttt{Sendable} is restricted to normalized paths.
+
+\paragraph{The other certified answers.} Another 268 pairs receive a certified answer not about client-visible behavior: 95 of class (a) and 173 of class (b). In all, 330 pairs (63\,\%, or 84\,\% of parseable pairs) receive a certified answer. We report them separately because a class-(b) intent says nothing about what a client sees.
+
+\paragraph{What blocks the rest.} Parsing is not the obstacle: every refusal comes from a file absent from the repository (\texttt{h5bp} includes an empty \texttt{sites-enabled/*} and absolute paths such as \texttt{/etc/nginx/mime.types}). Of the 62 refused inferences, 57 touch an opaque location: 40 in Nextcloud (PHP locations using \texttt{index} with a variable), 14 in Discourse (13 nested locations under \texttt{if}, 1 \texttt{map}), and 3 in \texttt{h5bp-ci}. The remaining 5 found no description: 3 for HTTP~413 under other directives, and 2 for a lookahead pattern with no verified automaton.
+
+\paragraph{Opaque locations and timings.} Among parsed versions, \texttt{h5bp} and Mastodon have no opaque location, and Discourse has 16 of 2\,208. In Nextcloud, 392 of 844 locations stay opaque; its 15 certified pairs concern the HTTPS redirect server and other modeled parts rather than its main routing. The three steps per pair take a median of 0.3 to 5.4\,s per series (at most 87\,s), and on the Nginx fixture inference runs the serve-mode cache (Section~\ref{sec:e2e}) reduces total time from 178\,s to 20.0\,s.
+
+\subsection{Are the verdicts right?}
+\label{sec:eval-gap}
+The theorems apply to the Lean models. We validate the models against the Linux kernel and real Nginx by differential testing, as Cedar does for its Lean model~\cite{cutler2024cedar}, and cross-check the firewall checker against an independent Z3 encoding.
+
+\paragraph{Firewall model against the kernel.} Our differential harness loads random rulesets into the Linux kernel inside an isolated network namespace, sends probe packets through virtual interfaces with connection tracking, marks, and other state, and reads verdicts and matched rules from counters. A third of the tables include two ip sets (\texttt{hash:ip} and \texttt{hash:ip,port}) with \texttt{set} matches and \texttt{SET} targets, some with fewer flags than their dimension; after each packet the harness reads the sets back, while the Python mirror evaluates the same probe. On a 600-table run with seed 17 (8\,290 packets, 29\,892 matched rules, 26\,747 set elements, whose first 60 tables and 836 packets form the default run), the kernel and the mirror agree on every decision, matched-rule list, and set content on both \texttt{iptables-nft} and \texttt{iptables-legacy}. This run validates the mirror; we compare the Lean model itself against the mirror on every table and packet of the default 60-table run (836 packets), covering both decision and persistent state, with zero disagreements.
+
+\paragraph{Fault injection.} To verify that the differential test can fail, we inject 21 faults into the Python mirror (wrong \texttt{CONNMARK} masks, a \texttt{limit} taking no token, a no-op \texttt{SET} target, and others). Each fault changes the result on 1 to 9 of the 60 default tables.
+
+\paragraph{Nginx model against a real server.} The Python mirror, the Lean model, and a real Nginx server answer the same random HTTP requests on random configurations (40 configurations and 400 HTTP requests by default; requests with an unmodeled outcome are not sent to the server). This test uncovered two discrepancies that the model now handles: a location without a handler refuses methods other than \texttt{GET}, \texttt{HEAD}, and \texttt{POST} with HTTP~405, and a \texttt{try\_files} URI fallback combined with \texttt{alias} is opaque. We also replayed the witnesses and counterexamples of 77 Nginx fixtures on a real server: all 41 witnesses and 41 of 52 counterexamples agree with the model in both versions, while the other 11 stem from documented modeling limits (an uninterpreted pattern, a path required to be both file and directory, or an unmodeled side) and reveal no model bug. The model assumes default URI normalization and selects the server by index rather than by the \texttt{Host} header.
+
+\paragraph{Firewall checker against Z3.} A 650-line script encodes the same JSON queries in Z3: packet fields as bit-vectors, first-match evaluation with jumps, marks, \texttt{limit}, \texttt{recent}, ip sets, connection state, persistent state, and intent obligations. Both sides agree on all 1\,602 compared queries (74 from 51 fixtures, 500 random queries, 1\,000 random queries with ip sets and intents, 12 on real pairs, and 16 scaling cases), and every example replays in a separate evaluator. Because the encoding is unverified, it serves strictly as an independent agreement oracle.
+
+% ============================================================================
+\section{Related Work}
+\label{sec:related}
+% ============================================================================
+
+We discuss network verification, the specification of network changes, verified firewall analysis, configuration checking, regression verification, and certificate checking in Lean. Table~\ref{tab:related} summarizes how the closest tools compare with ours on the target, the form of the change, the persistent state, the decision procedure, and the trust base.
+
+\paragraph{Data-plane and network verification.} Header Space Analysis~\cite{kazemian2012hsa} models packet headers as points in a space of bits and checks reachability, loops and isolation on a snapshot of the forwarding state. Veriflow~\cite{khurshid2013veriflow} checks network-wide invariants incrementally, as each forwarding rule is inserted, on equivalence classes of packets. NetKAT~\cite{anderson2014netkat} gives a language for network programs with a sound and complete equational theory, so that equivalence of two programs is decidable. Batfish~\cite{fogel2015batfish} and Minesweeper~\cite{beckett2017minesweeper} derive or encode the data plane from router configurations and check properties, including equivalence. These systems reason about the forwarding of a network, while we reason about the decisions of one host or one reverse proxy, persistent state included, with procedures proved in a proof assistant.
+
+\paragraph{Specifying and checking network changes.} Rela~\cite{xu2024rela} specifies a change as a relation between the forwarding paths before and after it, and checks the relation with automata; it is the closest in spirit to our change contracts. Jinjing~\cite{tian2019jinjing} checks and synthesizes updates of access control lists across the devices of a network against an intent language, with an SMT encoding. Differential Network Analysis~\cite{zhang2022dna} computes the reachability differences between two versions of a network incrementally. SecGuru, part of the validation of Azure's datacenters~\cite{jayaraman2019secguru}, checks access control lists against contracts with an SMT solver before they are deployed. Campion~\cite{tang2021campion} localizes behavioral differences between two router configurations to configuration lines, Margrave~\cite{nelson2010margrave} answers change-impact queries on firewall policies, Liu and Gouda~\cite{liu2009queries} answer queries on firewall policies with decision diagrams, and FIREMAN~\cite{yuan2006fireman} finds misconfigurations with symbolic model checking. These tools trust an SMT solver or an unverified implementation, where our procedure is complete on a static fragment and proved down to the printed verdict, for host rulesets with persistent state and for Nginx.
+
+\paragraph{Verified firewall analysis.} Diekmann et al.\ formalized \texttt{iptables} in Isabelle/HOL~\cite{diekmann2015simplification,diekmann2016networking,diekmann2018iptables}: a semantics with a ternary logic for unknown matches, verified simplifications, and the computation of a service matrix by a tool extracted to Haskell, fffuu. We compared capabilities from its sources and paper, since its repository has no binary and its build needs a Haskell toolchain of 2018. fffuu analyzes one chain of one ruleset and does not compare two versions; it considers packets in state \texttt{NEW} only, so the change of the 2016 pair, about established traffic, is outside what it sees. It reads a small set of matches exactly and over-approximates the others, and refuses a filter table with \texttt{MARK}, \texttt{CONNMARK} or \texttt{SET}: of our 75 firewall fixtures, 22 use only matches that it reads exactly, 44 use matches that it abstracts and 9 would be refused. We treat an unmodeled match as an unknown with the same value in both versions, compare two versions, model the persistent state, and add Nginx.
+
+\paragraph{Configuration checking.} Encore~\cite{zhang2014encore} learns correlations between configuration entries and their environment to detect misconfigurations, and ConfValley~\cite{huang2015confvalley} validates the configurations of cloud services against specifications in a dedicated language. Gixy~\cite{gixy} is a static analyzer for Nginx configurations that looks for known insecure patterns. Zelkova~\cite{backes2018zelkova} checks AWS access policies with SMT, including whether one policy is more permissive than another, and Cedar~\cite{cutler2024cedar} formalizes an authorization language in Lean and validates it by differential testing, which we also do. Rehearsal~\cite{shambaugh2016rehearsal} verifies determinism and idempotence of Puppet manifests. Apart from Zelkova, these tools check one configuration against rules or learned norms, where we compare two versions with a completeness guarantee.
+
+\paragraph{Regression verification and semantic differencing.} Regression verification~\cite{godlin2013regression} uses the old program as the specification of the new one; REVE~\cite{felsing2014reve} automates it for programs with recursion by inferring coupling predicates. SymDiff~\cite{lahiri2012symdiff} and differential assertion checking~\cite{lahiri2013dac} compare two versions of imperative programs with an SMT solver, product programs~\cite{barthe2011product} reduce relational properties to ordinary verification, and differential symbolic execution~\cite{person2008dse} compares path summaries of two versions. ARDiff~\cite{badihi2020ardiff} scales equivalence checking by abstracting the code that both versions share, CLEVER~\cite{mora2018clever} checks equivalence only for the behaviors that a given client can observe, and shadow symbolic execution~\cite{kuchta2018shadow} explores the old and new versions together to find inputs on which a patch changes behavior. For general programs equivalence is undecidable, so these are incomplete, while configurations are finite enough that our checker decides non-regression outside $\Delta$.
+
+\paragraph{Certificates versus verified procedures.} Lean~4 offers another route: \texttt{bv\_decide}~\cite{leansat} reduces a bit-vector goal to SAT, runs an external solver, and checks its certificate in Lean, while Lean-SMT~\cite{leansmt} reconstructs proofs from an SMT solver. An encoding of our contracts into bit-vectors would let a solver perform the search and Lean check the result.
+
+We prove the decision procedure instead for three reasons: a per-run certificate says nothing about completeness or a static fragment; reducing our automata, tries, and persistent state to bit-vectors would itself require a verified translation; and our checker runs without an external solver. The trade-off is the proof effort and the performance tuning of a mature solver, and note that \texttt{bv\_decide} evaluates its checker in compiled code and thus trusts the Lean compiler just as \texttt{compiled} does. Our \texttt{kernel} engine adopts the checkable-certificate route for Nginx inside the Lean kernel, removing the compiler from the trust base at the cost of time and memory.
+
+\begin{table}[t]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}llllll@{}}
+\toprule
+\textbf{System} & \textbf{Target} & \textbf{Two versions} & \textbf{Persistent state} & \textbf{Decision procedure} & \textbf{Trust} \\
+\midrule
+HSA~\cite{kazemian2012hsa}, Veriflow~\cite{khurshid2013veriflow} & forwarding state & no & no & yes & unverified implementation \\
+NetKAT~\cite{anderson2014netkat} & network programs & equivalence & no & yes (proved on paper) & implementation \\
+Rela~\cite{xu2024rela} & forwarding paths & relational spec & no & yes & unverified implementation \\
+Jinjing~\cite{tian2019jinjing}, SecGuru~\cite{jayaraman2019secguru} & ACLs & intent / contract & no & SMT & SMT solver, encoding \\
+DNA~\cite{zhang2022dna}, Campion~\cite{tang2021campion} & network configs & differences & no & yes & unverified implementation \\
+Zelkova~\cite{backes2018zelkova} & IAM policies & permissiveness & no & SMT & SMT solver, encoding \\
+fffuu~\cite{diekmann2018iptables} & \texttt{iptables} & no & no (over-approx.) & yes & Isabelle/HOL, extraction \\
+Gixy~\cite{gixy} & \texttt{nginx.conf} & no & no & no (patterns) & implementation \\
+\textbf{\tool} & \textbf{\texttt{iptables}, \texttt{nginx.conf}} & \textbf{intent, inferred} & \textbf{yes, on traces if kept} & \textbf{yes, complete on a fragment} & \textbf{Lean kernel (and compiler, JSON parser if compiled)} \\
+\bottomrule
+\end{tabular}%
+}
+\caption{Comparison with related tools. ``Two versions'': how a change is specified. ``Decision procedure'': whether the tool decides its question exactly on its model. ``Trust'': what a verdict rests on beyond the model.}
+\label{tab:related}
+\end{table}
+
+% ============================================================================
+\section{Limitations and Future Work}
+\label{sec:limits}
+% ============================================================================
+
+\begin{itemize}
+  \item \textbf{Models, not software.} The theorems are about the Lean models. The firewall kernel runs validate the Python mirror, and the Lean model is compared with the mirror on 60 tables only; ip sets are tested on \texttt{hash:ip} and \texttt{hash:ip,port} only. In the replays, 43 of the 61 replayable Nginx pairs of class (c) reproduce a client-visible change and none fails, but 11 of the 52 fixture counterexamples do not reproduce, for documented modeling limits. Remedy: compare the Lean model with the kernel directly, and test more types of ip sets.
+  \item \textbf{Scope of the models.} The firewall model covers the filter table for IPv4; NAT, IPv6, and the other tables are outside it. The Nginx model selects the server by index, assumes default URI normalization, ignores directives such as \texttt{add\_header} or TLS settings, and makes opaque the locations it does not follow, such as those using \texttt{index} with a variable. Remedy: extend the firewall model to NAT, IPv6, and \texttt{nftables} sets and maps, and select Nginx servers by the \texttt{Host} header.
+  \item \textbf{State and time.} Traces are compared from a shared initial state, with the same environment steps in both versions. With \texttt{state\_changes: allowed}, as on every real firewall pair we studied, the guarantee is per packet only. Windows of \texttt{limit} and \texttt{recent} that depend on elapsed time are tested against the kernel only with windows longer than the run. Remedy: a trace contract that bounds where the state may differ, instead of allowing any change.
+  \item \textbf{Trusted parts outside the binary.} The parsers of the configurations and the YAML resolution of intents (several hundred lines of Python) are not verified. Remedy: move the resolution into Lean, as the translation of intents already is.
+  \item \textbf{The \texttt{kernel} engine.} The engine that does without the compiler decides small configurations only: no real Nginx history pair is under its work bound, and the firewall intents with two rules on the connection mark pass its memory limit. Remedy: more compact checkable certificates, certified automata for regular expressions, and a representation of mark tests that does not split by bit.
+  \item \textbf{Completeness.} The checker is complete when it answers, and the static fragment says when it does. The Nginx predicate is too costly to compute on the largest real configurations, and the worst-case size of partitions and trees is exponential in the number of independent conditions. Remedy: compute the Nginx static fragment lazily, along the branches that the search explores.
+  \item \textbf{Intents.} An intent that declares too broad a delta certifies too much (Section~\ref{sec:hook}). Inferred intents describe what a change does; a reviewer must judge what was meant. On rulesets of about 5\,000 rules, inference takes 37\,s to 132\,s per pair, and some of its changes only say where decisions change (Section~\ref{sec:eval-firewall}). Remedy: split those changes by the state that decides them.
+  \item \textbf{Evaluation.} The Nginx histories are sample configurations that projects ship rather than production deployments, the equivalence query returns one HTTP request per pair, and the firewall corpus has few dated pairs. Remedy: evaluate whether the checker improves automated agent reliability in a controlled study over historical tickets with a real-kernel and real-Nginx oracle, comparing arms under the same model and budget across multiple seeds.
+\end{itemize}
+
+% ============================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+% ============================================================================
+
+A change contract states what a configuration edit does and claims that nothing else changes. We check it with decision procedures proved sound in Lean~4 against models of \texttt{iptables} and Nginx, complete whenever they answer and proved end to end down to the printed verdict. For firewalls, the contract covers persistent state and lifts to packet traces when state is preserved (and holds per packet otherwise). When no intent is provided, untrusted inference proposes a certified contract that makes hidden effects explicit to reviewers, from established-traffic changes in real corporate firewalls to client-visible outcome changes across public Nginx histories.
+
+\ifanonymous
+\paragraph{Artifact.} The code, the Lean proofs, the scripts and the data of this paper will be made available; an anonymized copy is available to reviewers on request.
+\else
+\paragraph{Artifact.} The code, the Lean proofs, the scripts and the data of this paper are at \url{https://github.com/vincent-abel/lean-diff-proof}.
+\fi
+
+\bibliographystyle{plain}
+\bibliography{references}
+
+\appendix
+% ============================================================================
+\section{Lean Statements of the Main Theorems}
+\label{app:lean}
+% ============================================================================
+
+The statements below are copied from the Lean sources, without their proofs, and in the order of the body: contracts and traces, checkers, intents, certificates, and what the binary prints. Some docstrings are shortened or left out. The library has no \texttt{sorry}, and these theorems depend only on the axioms \texttt{propext}, \texttt{Classical.choice} and \texttt{Quot.sound}.
+
+\input{appendix}
+
+% ============================================================================
+\section{The Kernel Engine in Detail}
+\label{app:kernel}
+% ============================================================================
+
+\paragraph{Generated proofs.} For a single delta, \tool{} writes a Lean file with the theorems of the contract and has the kernel check it. The proofs instantiate lemmas proved once: a congruence lemma for a window of rules that changes between an unchanged prefix and suffix, a lemma that skips the prefix rules that cannot match the delta, and for Nginx a congruence lemma for the replacement of one location block. Boolean premises over the rule list are discharged by \texttt{decide}. When a rule can change the persistent state, the claim on the state is decided by the stateful checker evaluated by the kernel. On the 75 firewall fixtures, the \texttt{kernel} engine gives the verdict of \texttt{compiled} on every obligation; 37 of them need the claim on the state.
+
+\paragraph{Certificate components.} The kernel can evaluate the whole checker, but for Nginx this is practical only for two or three locations with short paths: on the Nginx example, with its \texttt{delta} intent, kernel evaluation of the checker takes 101 to 167\,s and about 16\,000\,MiB. Most of the cost lies in splitting boxes on paths, each a full product of automata. A checkable certificate avoids these splits; its five components are validated as follows.
+\begin{itemize}
+  \item \emph{Product automaton (\texttt{ProductCert}):} a product of automata sharing one character partition, given as product states (tuples of component states) and a successor table. Its check validates every row, and its soundness theorem states that the run of every path ends at a state whose tuple holds the state of every component.
+  \item \emph{Path matcher (\texttt{PathCert}):} one product over the location matchers of V1 and V2 and a few auxiliary automata. The \emph{acceptances} of a product state are the components that accept there; the location selected by Nginx is read directly from the acceptances at the state of the path.
+  \item \emph{Dimension projection (\texttt{NginxRead}, \texttt{NginxProj}):} the regions of the intent, \texttt{Sendable}, and the outcome are read from the same acceptances. The other dimensions of an HTTP request are projected onto finite representatives defined by thresholds that Boolean checks validate, ensuring that an HTTP request and its projection produce the same reads.
+  \item \emph{Obligation checker (\texttt{NginxCheck}):} a Boolean checker that decodes the query itself, validates the base conditions, and returns every obligation of the intent with its verdict. Each check runs over one product state per acceptance group, every server, and the representatives of that server; besides the obligations of Section~\ref{sec:model}, the plan includes an effectiveness obligation per change.
+  \item \emph{Abstract file evaluation (\texttt{NginxAbs}):} a location with \texttt{root}, \texttt{try\_files}, \texttt{error\_page}, \texttt{index}, or one \texttt{rewrite} to a fixed URI depends on files not specified by the HTTP request and may trigger internal redirects. An abstract evaluator explores both outcomes of every file test to cover every filesystem state; any unconfirmed obligation (for instance behind a rewrite keeping a capture) returns \texttt{unsupported}, never a wrong verdict.
+\end{itemize}
+The generated file states the verdicts and proves them by \texttt{decide +kernel}. Each rejected obligation gets a counterexample HTTP request that the kernel checks too.
+
+\paragraph{Bounds and memory.} Before Lean starts, \texttt{kernel} estimates the work of a certificate: product entries times components (at most 16\,000), and triples of acceptance group, server, and representative times obligation loops (at most 350\,000). Above either bound the answer is \texttt{unsupported}. Every Lean process runs under a hard memory limit, 8\,192\,MiB by default: in a transient systemd scope with no swap when available, else under \texttt{prlimit} on address space, else Lean is not started. Lean's own \texttt{-M} option alone is not a hard bound (runs reached about 53\,000\,MiB under \texttt{-M 8192}). A run stopped by the memory or time limit returns \texttt{unsupported} with the reason.
+
+\paragraph{Undecided targets.} Of the 9 Nginx fixtures that the certificate route does not decide (Section~\ref{sec:eval-kernel}), 4 exceed the work bound, 2 have an obligation that the certificate checker does not confirm (a rewrite keeping a capture, and a directive claim on locations with \texttt{try\_files}), and 3 exceed 4\,096\,MiB. On the 30 Discourse pairs, the products have 508\,872 to 13\,734\,760 entries times components, and 232\,320 to 1\,309\,440 triples. Of the 112 firewall intents with \texttt{changes}, run by kernel evaluation of the checker within 180\,s and 4\,096\,MiB, 101 match \texttt{compiled} (66 certified, 35 rejected), 1 is an invalid intent for both engines, 8 exceed these bounds, and 2 are outside the fragment for both engines.
+
+% ============================================================================
+\section{Scalability Table}
+\label{app:scale}
+% ============================================================================
+
+\begin{table}[H]
+\centering
+\small
+\setlength{\tabcolsep}{6pt}
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+ & \multicolumn{5}{c}{$N$} \\
+\cmidrule(l){2-6}
+\textbf{Input and mode} & \textbf{10} & \textbf{100} & \textbf{200} & \textbf{500} & \textbf{1\,000} \\
+\midrule
+Firewall, disjoint, naive proof & 782 (fail) & 12\,481 (fail) & timeout & timeout & \\
+Firewall, disjoint, \texttt{kernel} & 336 & 724 & 1\,138 & 2\,526 & \\
+Firewall, disjoint, \texttt{compiled} & \textbf{35} & \textbf{63} & \textbf{120} & \textbf{451} & 1\,556 \\
+\midrule
+Firewall, overlap, naive proof & 497 & 7\,635 (fail) & timeout & timeout & \\
+Firewall, overlap, \texttt{kernel} & 318 & 643 & 1\,035 & 2\,200 & \\
+Firewall, overlap, \texttt{compiled} & \textbf{32} & \textbf{61} & \textbf{148} & \textbf{428} & 1\,451 \\
+\midrule
+Nginx, routes, naive proof & 1\,819 (fail) & 14\,288 (fail) & 14\,876 (fail) & 16\,275 (fail) & \\
+Nginx, routes, \texttt{kernel} & 399 & 1\,116 & 1\,984 & 4\,756 & \\
+Nginx, routes, \texttt{compiled} & \textbf{43} & \textbf{128} & \textbf{239} & \textbf{636} & 1\,459 \\
+\midrule
+Nginx, mixed, \texttt{compiled} & 58 & 376 & 767 & 2\,172 & 4\,721 \\
+\bottomrule
+\end{tabular}
+\caption{Median time in milliseconds of three runs, process start-up included. The \texttt{kernel} rows are generated proofs; the naive proof unfolds both configurations and leaves them to \texttt{grind}. ``Fail'' means that the proof stopped without proving every obligation, usually at a Lean limit; ``timeout'' is 30\,s. The column $N = 1\,000$ and the mixed family were run for \texttt{compiled} only.}
+\label{tab:scale}
+\end{table}
+
+\end{document}

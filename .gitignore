@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+
+# Lean 4 / Lake build artifacts
+lean_core/.lake/
+
+# LaTeX intermediate files (keep main.pdf & main_fr.pdf)
+paper/*.aux
+paper/*.bbl
+paper/*.blg
+paper/*.log
+paper/*.out
+paper/*.fls
+paper/*.fdb_latexmk
+paper/*.synctex.gz
+
+# Benchmark outputs
+benchmarks/results/
+
+# Public firewall corpus, downloaded by scripts/fetch_corpus.py
+benchmarks/corpus/
+
+# Local, machine-specific configuration
+*.local.*

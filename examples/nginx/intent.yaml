@@ -1,0 +1,15 @@
+# Sysadmin/Dev intent:
+# "Widen /api/upload client_max_body_size from 4g to 16g,
+#  keep /admin protected by HTTP 401 when unauthenticated,
+#  and guarantee ZERO behavioral change on all other paths & sizes."
+
+delta:
+  path: "/api/upload"
+  old_max_body: "4g"
+  new_max_body: "16g"
+  expected_upstream: "http://upload_service"
+  # witness_body is optional: auto-discovered from old_max_body + 1 if omitted!
+
+security_invariants:
+  - path: "/admin"
+    unauthenticated_status: 401
